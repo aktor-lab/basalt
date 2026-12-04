@@ -106,8 +106,10 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
-    if (kv_floor <= 0) return;
     std::string e;
+    if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, e);
+    if (kv_floor <= 0) return;
+    e.clear();
     if (!commit_settle(e)) basalt::log::warn("basalt serve", "commit settle before KV trim: %s", e.c_str());
     e.clear();
     basalt::core::SessionState& u = slot_state(b);
