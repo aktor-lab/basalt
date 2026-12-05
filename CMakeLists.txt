@@ -719,6 +719,9 @@ if(BUILD_TESTING)
   add_executable(qwen4_slot_reset_test tests/models/qwen4exp/slot_reset_test.cpp)
   target_include_directories(qwen4_slot_reset_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME qwen4_slot_reset_test COMMAND qwen4_slot_reset_test)
+  add_executable(qwen4_df2_round_rows_test tests/models/qwen4exp/df2_round_rows_test.cpp)
+  target_include_directories(qwen4_df2_round_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME qwen4_df2_round_rows_test COMMAND qwen4_df2_round_rows_test)
   # shared code must not include a model; models must not include each other
   # a check of the tree's text, in bash and python3: Linux's run covers it for every platform
   if(NOT WIN32)

@@ -45,7 +45,7 @@ int QfnEngine::init_slots() {
     df2_solo_policy_ = (int) basalt::core::exp_flag("df2_solo_policy", 1.0);
     df2_solo_drafts_ = (int) basalt::core::exp_flag("df2_solo_drafts", 1.0);
     df2_row_cost_ = basalt::core::exp_flag("df2_row_cost", 0.035);
-    df2_c4_cap_ = (int) basalt::core::exp_flag("df2_c4_cap", 0.0);
+    df2_c4_cap_ = (int) basalt::core::exp_flag("df2_c4_cap", -1.0);
     df2_c8_cap_ = (int) basalt::core::exp_flag("df2_c8_cap", 0.0);
     if (df2_on) {
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121

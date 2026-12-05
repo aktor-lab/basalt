@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qfn_round_rows.hpp"
 #include "qfn_session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -33,10 +34,18 @@ void QfnSession::reset() {
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
 int QfnSession::round_rows(int slots) const {
     if (e_.df2_on) {
-        int br = batch_rows();
-        if (slots >= 8 && e_.df2_c8_cap_ > 0) br = std::min(br, std::max(slots, e_.df2_c8_cap_));
-        else if (slots >= 4 && e_.df2_c4_cap_ > 0) br = std::min(br, std::max(slots, e_.df2_c4_cap_));
-        return br;
+        Df2RoundRowsParams p;
+        p.batch_rows = batch_rows();
+        p.slots = slots;
+        p.dm_rows = e_.ver.dm_rows();
+        p.default_dm_rows = basalt::kernels::kVerifyDmMaxRows;
+        p.df2_busy_slots = e_.df2_busy_slots_;
+        p.df2_c4_cap = e_.df2_c4_cap_;
+        p.df2_c8_cap = e_.df2_c8_cap_;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+        p.sm121 = true;
+#endif
+        return df2_round_rows(p);
     }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
     return std::min(batch_rows(), std::max(slots, dm));

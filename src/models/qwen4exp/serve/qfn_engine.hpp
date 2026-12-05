@@ -509,7 +509,7 @@ private:
     int df2_solo_policy_{1};
     int df2_solo_drafts_{1};
     double df2_row_cost_{0.035};
-    int df2_c4_cap_{0};
+    int df2_c4_cap_{-1};
     int df2_c8_cap_{0};
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
