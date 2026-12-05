@@ -352,6 +352,11 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         ~Others() { f = false; }
     } others{read_others_};
     read_others_ = r.others;
+    // No other slot decodes: the batch rounds are over, and the slot count of their last round is not this request's.
+    // Left at that count, the request's windows (slot 0's, the solo session's) would refuse the solo windows they take on a
+    // fresh engine and run as one-row batch windows instead, which round differently: the same prompt would answer
+    // differently after a batch round than before one.
+    if (!r.others) slots_running_ = 1;
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.

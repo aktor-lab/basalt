@@ -553,7 +553,7 @@ private:
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
     int df2_busy_slots_ = 0;      ///< active slots at which to shorten DFlash2 windows (zero disables)
     int df2_busy_window_ = 1;    ///< target rows per slot in a busy round, anchor included
-    int slots_running_ = 1;            ///< the slots of the last round
+    int slots_running_ = 1;            ///< the slots of the last round (1 again once a prompt is read with no slot decoding)
 
     int init_prompt();
     int init_verify();
