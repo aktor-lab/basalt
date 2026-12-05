@@ -11,6 +11,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <cuda_runtime.h>
@@ -426,11 +427,12 @@ bool Qwen4Dflash2Weights::load_from(const std::string& cfg_txt, const std::strin
         ~FileGuard() { if (f) std::fclose(f); }
     } fguard{sf};
 
-    std::fseek(sf, 0, SEEK_END);
-    const uint64_t file_sz = (uint64_t) std::ftell(sf);
+    // 64-bit size and seek: `long` is 32 bits on Windows.
+    uint64_t file_sz = 0;
+    if (!basalt::platform::file_size(st_path, file_sz)) return fail("cannot read the size of " + st_path);
     if (st_off > file_sz || (st_bytes != 0 && st_off + st_bytes > file_sz)) return fail("the SafeTensors range lies outside " + st_path);
     const uint64_t fsz = st_bytes != 0 ? st_bytes : file_sz - st_off;   // the SafeTensors file's own size
-    if (std::fseek(sf, (long) st_off, SEEK_SET) != 0) return fail("cannot seek in " + st_path);
+    if (basalt::platform::fseek64(sf, (int64_t) st_off, SEEK_SET) != 0) return fail("cannot seek in " + st_path);
     uint64_t hlen = 0;
     if (fsz < 8 || std::fread(&hlen, 8, 1, sf) != 1 || hlen == 0 || hlen > (64ull << 20) || 8 + hlen > fsz)
         return fail("invalid SafeTensors header size");
@@ -492,7 +494,7 @@ bool Qwen4Dflash2Weights::load_from(const std::string& cfg_txt, const std::strin
         }
         const size_t nbytes = (size_t) (t->off1 - t->off0);
         h_raw.resize(nbytes);
-        if (std::fseek(sf, (long) (st_off + data_base + t->off0), SEEK_SET) != 0 ||
+        if (basalt::platform::fseek64(sf, (int64_t) (st_off + data_base + t->off0), SEEK_SET) != 0 ||
             std::fread(h_raw.data(), 1, nbytes, sf) != nbytes) {
             err = "qwen4exp dflash2: failed reading " + name;
             return false;
