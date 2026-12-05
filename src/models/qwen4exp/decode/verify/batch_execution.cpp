@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -12,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -166,7 +168,27 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         return false;
     }
     order_after_commit();
-    set_head_keep(0);   // the slots sample with their own parameters: every row exact
+    int batch_keep = 0;
+    static const bool batch_vhead_screen =
+        exp_flag("batch_vhead_screen", exp_flag("q80p_center_seed", 1.0)) != 0.0;
+    if (batch_vhead_screen && R <= basalt::kernels::kVerifySegMaxT && le_ >= g.n_layers) {
+        int k = 1;
+        for (int t = 0; t < R; ++t) {
+            const basalt::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
+            if (sp.logit_bias != nullptr) { k = 0; break; }
+            if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
+                (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f)) {
+                k = 0; break;
+            }
+            if (!sp.greedy && sp.temperature > 0.0f) {
+                const int n = basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab_);
+                if (n > basalt::kernels::kQ80pKeepMax) { k = 0; break; }
+                if (n > k) k = n;
+            }
+        }
+        batch_keep = k;
+    }
+    set_head_keep(batch_keep);   // default-on exact q80p screen when safe (--exp batch_vhead_screen=0 or q80p_center_seed=0 disables)
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
     if (le != cudaSuccess) {

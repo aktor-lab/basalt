@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/diag.hpp"
 #include "q80p.cuh"
 #include "smem_opt_in.cuh"
 
@@ -41,7 +42,16 @@ struct VScratch {   // the screen's last block clears the histogram and the coun
     unsigned done;
     unsigned lcnt[8], ldone;   // q80p_vhead_list's counts and arrivals, cleared by its last block
     unsigned fail;             // the share's input did not come (q80p_vhead_fetch), read by q80p_vhead_list
+    unsigned long long best[8]; // --exp q80p_center_seed=1: packed (ordered_f32(cs) << 32) | row_id
 };
+
+__device__ __forceinline__ bool f32_finite_bits(float f) {
+    return (__float_as_uint(f) & 0x7f800000u) != 0x7f800000u;
+}
+__device__ __forceinline__ uint32_t f32_to_ordered(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
 
 // The split's link (host memory both cards map, q80p_vhead_link_words words): the window's number (written by the
 // host), then each card's words, a 64-byte line each, carrying the number of the window they belong to.
@@ -376,8 +386,8 @@ __device__ __forceinline__ void screen_load(const uint8_t* __restrict__ row, int
 // With `pub` (the split's link), the last block also publishes the thresholds there for the window; with `sub` (the
 // link, on the share's card), it raises each threshold to the one published for this window, when that comes within
 // kPubWaitNs.
-template <int B, int NC>
-__global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* __restrict__ w,
+template <int B, int NC, bool CENTER_SEED = false>
+__global__ void __launch_bounds__(WPB * WARP, (B == 64 || NC < 8) ? 2 : 1) q80p_screen_kernel(const uint8_t* __restrict__ w,
                                                                  const Q81Block* __restrict__ x, float* __restrict__ y,
                                                                  int n_out, int n_scr, const int* __restrict__ k,
                                                                  VScratch* __restrict__ vs, unsigned* pub,
@@ -387,6 +397,8 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
     __shared__ __align__(16) int4 sy[NC][2][B];   // a column's codes per block, in two halves
     __shared__ __align__(16) float4 sc[NC][B];    // 6-bit: {4d, -31.625 sum q, 1.5 d sum|q|,0}; 4-bit: {16d, -7.53125 sum q, 7.5 d sum|q|,0}
     __shared__ float wmax[WPB][NC];
+    __shared__ float wcmax[WPB][NC];
+    __shared__ int wcrow[WPB][NC];
     __shared__ int bad[NC];
     __shared__ bool last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -430,6 +442,8 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
     float lmax[NC];
 #pragma unroll
     for (int j = 0; j < NC; ++j) lmax[j] = __int_as_float(0xff800000);
+    float best_c = __int_as_float(0xff800000);
+    int best_r = -1;
     for (int row = row0; row < n_scr; row += stride) {
         const int nrow = row + stride;
         ScreenRow<B> nxt;
@@ -476,7 +490,12 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         const int col = (lane / (16 / P2)) % P2;
         // the rounding of both sides is far inside the 1/16 margin (see the header)
         const float m = fmaf(ws, 1.0625f, 1e-6f);
-        if (lane < 16 && lane % (16 / P2) == 0 && col < NC) y[(size_t) col * n_out + row] = cs + m;
+        if (lane < 16 && lane % (16 / P2) == 0 && col < NC) {
+            y[(size_t) col * n_out + row] = cs + m;
+            if constexpr (CENTER_SEED) {
+                if (f32_finite_bits(cs) && cs > best_c) { best_c = cs; best_r = row; }
+            }
+        }
 #pragma unroll
         for (int j = 0; j < NC; ++j)
             if (col == j && lane < 16) lmax[j] = fmaxf(lmax[j], cs - m);
@@ -489,6 +508,14 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
         if (lane == 0) wmax[warp][j] = m;
     }
+    if constexpr (CENTER_SEED) {
+        constexpr int P2 = NC <= 1 ? 1 : NC <= 2 ? 2 : NC <= 4 ? 4 : 8;
+        const int col = (lane / (16 / P2)) % P2;
+        if (lane < 16 && lane % (16 / P2) == 0 && col < NC) {
+            wcmax[warp][col] = best_c;
+            wcrow[warp][col] = best_r;
+        }
+    }
     __syncthreads();
     if (tid < NC && !bad[tid]) {
         float m = wmax[0][tid];
@@ -498,6 +525,21 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
             m = fminf(fmaxf(m, -1000.0f), 1000.0f);
             const int bin = min(VHIST - 1, max(0, (int) floorf(m * VBIN) + VHIST / 2));
             atomicAdd(&vs->hist[tid][bin], 1u);
+        }
+        if constexpr (CENTER_SEED) {
+            float bc = wcmax[0][tid];
+            int br = wcrow[0][tid];
+#pragma unroll
+            for (int v = 1; v < WPB; ++v) {
+                if (wcrow[v][tid] >= 0 && (br < 0 || wcmax[v][tid] > bc)) {
+                    bc = wcmax[v][tid];
+                    br = wcrow[v][tid];
+                }
+            }
+            if (br >= 0 && f32_finite_bits(bc)) {
+                const unsigned long long key = ((unsigned long long) f32_to_ordered(bc) << 32) | (unsigned int) br;
+                atomicMax(&vs->best[tid], key);
+            }
         }
     }
     __syncthreads();
@@ -536,13 +578,29 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         }
         if (lane == 0)   // fewer than K maxima, the lowest bin, or a column without finite scales: every row
             vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
+        int seeded_tok = -1;
         if (keep == 1 && seed_tok != nullptr && c < n_seed && !bad[c]) {
             const int tok = __ldg(seed_tok + c);
             if (tok >= 0 && tok < n_scr) {
+                seeded_tok = tok;
                 const float seed_logit = row_dot_one<B>(w + (size_t) tok * P::kRowBytes, x + (size_t) c * B, lane);
-                if (lane == 0 && isfinite(seed_logit)) {
+                if (lane == 0 && f32_finite_bits(seed_logit)) {
                     const float eps = fmaxf(1e-4f, fabsf(seed_logit) * 1e-5f);
                     vs->thr[c] = fmaxf(vs->thr[c], seed_logit - eps);
+                }
+            }
+        }
+        if constexpr (CENTER_SEED) {
+            const unsigned long long bk = __shfl_sync(0xffffffffu, lane == 0 ? __ldcg(&vs->best[c]) : 0ull, 0);
+            if (lane == 0) vs->best[c] = 0ull;
+            if (keep == 1 && !bad[c] && bk != 0ull) {
+                const int brow = (int) (bk & 0xffffffffu);
+                if (brow >= 0 && brow < n_scr && brow != seeded_tok) {
+                    const float cl = row_dot_one<B>(w + (size_t) brow * P::kRowBytes, x + (size_t) c * B, lane);
+                    if (lane == 0 && f32_finite_bits(cl)) {
+                        const float eps = fmaxf(1e-4f, fabsf(cl) * 1e-5f);
+                        vs->thr[c] = fmaxf(vs->thr[c], cl - eps);
+                    }
                 }
             }
         }
@@ -735,7 +793,11 @@ void grids(int& screen, int& rows) {
         if (!set[dev].load(std::memory_order_relaxed)) {
             int sms = 0, a = 0, b = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, q80p_screen_kernel<B, 8>, WPB * WARP, 0);
+            const bool cs_flag = basalt::core::exp_flag("q80p_center_seed", 1.0) != 0.0;
+            if (cs_flag)
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, q80p_screen_kernel<B, 8, true>, WPB * WARP, 0);
+            else
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, q80p_screen_kernel<B, 8, false>, WPB * WARP, 0);
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, q80p_rows_kernel<B, NC>, WPB * WARP,
                                                           (size_t) NC * B * 4 * sizeof(int4));
             g[dev][0] = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
@@ -752,9 +814,15 @@ void launch(const void* w, const void* x, float* y, int n_out, int n_scr, const 
             unsigned* pub, const unsigned* sub, const int32_t* seed_tok, int n_seed) {
     int screen = 0, grid = 0;
     grids<B, NC>(screen, grid);
-    if (k != nullptr)
-        launch_pdl(q80p_screen_kernel<B, NC>, dim3((unsigned) screen), dim3(WPB * WARP), 0, s, (const uint8_t*) w,
-                   (const Q81Block*) x, y, n_out, n_scr, k, vs, pub, sub, seed_tok, n_seed);
+    if (k != nullptr) {
+        static const bool center_seed = basalt::core::exp_flag("q80p_center_seed", 1.0) != 0.0;
+        if (center_seed)
+            launch_pdl(q80p_screen_kernel<B, NC, true>, dim3((unsigned) screen), dim3(WPB * WARP), 0, s, (const uint8_t*) w,
+                       (const Q81Block*) x, y, n_out, n_scr, k, vs, pub, sub, seed_tok, n_seed);
+        else
+            launch_pdl(q80p_screen_kernel<B, NC, false>, dim3((unsigned) screen), dim3(WPB * WARP), 0, s, (const uint8_t*) w,
+                       (const Q81Block*) x, y, n_out, n_scr, k, vs, pub, sub, seed_tok, n_seed);
+    }
     if ((long long) grid * kListCap < n_out) grid = (n_out + kListCap - 1) / kListCap;
     const int per_block = (n_out + grid - 1) / grid;
     grid = (n_out + per_block - 1) / per_block;
@@ -898,7 +966,8 @@ static void prepare_cols() {
     int screen = 0, rows = 0;
     grids<B, NC>(screen, rows);
     cudaFuncAttributes fa;
-    cudaFuncGetAttributes(&fa, q80p_screen_kernel<B, NC>);
+    cudaFuncGetAttributes(&fa, q80p_screen_kernel<B, NC, false>);
+    cudaFuncGetAttributes(&fa, q80p_screen_kernel<B, NC, true>);
     cudaFuncGetAttributes(&fa, q80p_rows_kernel<B, NC>);
 }
 
