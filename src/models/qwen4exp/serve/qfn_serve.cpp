@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
+#include "qfn_round_rows.hpp"
 #include "qfn_session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -47,6 +48,9 @@ int QfnEngine::init_slots() {
     df2_row_cost_ = basalt::core::exp_flag("df2_row_cost", 0.035);
     df2_c4_cap_ = (int) basalt::core::exp_flag("df2_c4_cap", -1.0);
     df2_c8_cap_ = (int) basalt::core::exp_flag("df2_c8_cap", 0.0);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 120
+    df2_wide_sm120_ = basalt::core::plan_sms() >= kDf2WideSm120Sms;
+#endif
     if (df2_on) {
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
         const double def_busy_slots = 8.0;

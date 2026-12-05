@@ -45,6 +45,7 @@ int QfnSession::round_rows(int slots) const {
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
         p.sm121 = true;
 #endif
+        p.wide_sm120 = e_.df2_wide_sm120_;
         return df2_round_rows(p);
     }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;

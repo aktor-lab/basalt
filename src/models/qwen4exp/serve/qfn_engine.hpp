@@ -511,6 +511,7 @@ private:
     double df2_row_cost_{0.035};
     int df2_c4_cap_{-1};
     int df2_c8_cap_{0};
+    bool df2_wide_sm120_{false};   ///< sm_120 planning card of >= kDf2WideSm120Sms SMs: the c=4 cap by default
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);

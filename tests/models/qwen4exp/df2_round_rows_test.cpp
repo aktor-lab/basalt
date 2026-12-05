@@ -85,5 +85,45 @@ int main() {
     p.df2_c4_cap = 0;
     if (!check(df2_round_rows(p) == 40, "sm_120 explicit df2_c4_cap=0 must remain uncapped")) return 1;
 
+    // 8. sm_120 with >= 160 SMs (RTX 5090 / PRO 6000, df2_busy_slots == 0): the default is --exp df2_c4_cap=16
+    //    for 4 <= slots < 16; slots >= 16 and slots < 4 stay as before; explicit overrides still win
+    p.df2_busy_slots = 0;
+    p.dm_rows = 0;
+    p.wide_sm120 = true;
+    p.df2_c4_cap = -1;
+    for (int s : {1, 2, 3}) {
+        p.slots = s;
+        if (!check(df2_round_rows(p) == 40, "wide sm_120 default must not cap slots < 4")) return 1;
+    }
+    for (int s : {4, 5, 8, 12, 15}) {
+        p.slots = s;
+        Df2RoundRowsParams q = p;
+        q.wide_sm120 = false;
+        q.df2_c4_cap = 16;
+        if (!check(df2_round_rows(p) == 16 && df2_round_rows(p) == df2_round_rows(q),
+                   "wide sm_120 default must equal --exp df2_c4_cap=16 for 4 <= slots < 16")) return 1;
+    }
+    for (int s : {16, 32, 64}) {
+        p.slots = s;
+        if (!check(df2_round_rows(p) == 40, "wide sm_120 default must leave slots >= 16 uncapped")) return 1;
+    }
+    p.slots = 4;
+    p.df2_c4_cap = 0;
+    if (!check(df2_round_rows(p) == 40, "explicit df2_c4_cap=0 must disable the wide sm_120 default")) return 1;
+    p.df2_c4_cap = 8;
+    if (!check(df2_round_rows(p) == 8, "explicit df2_c4_cap=8 must override the wide sm_120 default")) return 1;
+    p.df2_c4_cap = -1;
+    p.slots = 8;
+    p.df2_c8_cap = 24;
+    if (!check(df2_round_rows(p) == 24, "explicit df2_c8_cap=24 must apply at slots >= 8 on wide sm_120")) return 1;
+    p.df2_c8_cap = 0;
+
+    // 9. sm_120 below 160 SMs (RTX PRO 4500 82 / RTX 5060 Ti 36): default stays uncapped
+    p.wide_sm120 = false;
+    for (int s : {4, 8, 15}) {
+        p.slots = s;
+        if (!check(df2_round_rows(p) == 40, "sm_120 below 160 SMs must stay uncapped by default")) return 1;
+    }
+
     return 0;
 }
