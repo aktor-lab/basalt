@@ -1657,6 +1657,11 @@ bool SessionRequest::yield_admission() {
 Flow SessionRequest::read_windows(int64_t to, int fw) {
     int32_t pick = 0;
     basalt::model::ModelSession* s = &rt_.session();
+    if (const basalt::model::Result rb = s->round_begin(1); !rb.ok()) {
+        basalt::log::error("basalt serve", "%s", rb.message.c_str());
+        std::printf("ERR %s\n", rb.message.c_str());
+        return Flow::error;
+    }
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
         basalt::model::DecodeRequest d;

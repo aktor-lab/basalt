@@ -111,6 +111,22 @@ int main(int argc, char** argv) {
         std::printf("T=%d  result %zu  history %zu  snapshots %zu  differing values%s\n", T, d0, d1, d2,
                     d0 + d1 + d2 ? "  DIFF" : "");
         fail += d0 + d1 + d2 != 0;
+        // advance_history = false: bitwise identical R and hist_snap while leaving history untouched (verify windows)
+        {
+            reset();
+            k::PleWindowArgs a;
+            a.R = R; a.block_out = bo; a.inject = inj; a.key = key; a.value = val; a.history = hist; a.hist_snap = snap;
+            a.scratch = win; a.T = T; a.advance_history = false;
+            k::native_ple_window(a, w, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            const size_t nr = ndiff(out[0][0], down(R, (size_t) T * D));
+            const size_t nh = ndiff(h_hist, down(hist, HS));
+            const size_t ns = ndiff(out[0][2], down(snap, (size_t) T * HS));
+            if (nr + nh + ns != 0)
+                std::printf("T=%d  advance_history=false: result %zu  history_mutated %zu  snapshots %zu  DIFF\n",
+                            T, nr, nh, ns);
+            fail += nr + nh + ns != 0;
+        }
         for (int j = 0; j < 3 && T == 2; ++j)
             for (size_t i = 0; i < out[0][j].size(); ++i)
                 if (std::memcmp(&out[0][j][i], &out[1][j][i], 4) != 0) {

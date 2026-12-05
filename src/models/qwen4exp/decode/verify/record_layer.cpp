@@ -91,7 +91,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.key = ple_side ? v_.ple_key_ : v_.xn_;
         pa.value = ple_side ? v_.ple_val_ : v_.z_;
         pa.history = v_.batch_rec_ ? v_.ple_work_ : ss.ple.hist; pa.segs = v_.batch_rec_ ? v_.segb_ : nullptr;
-        pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
+        pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n; pa.advance_history = false;
         try {
             native_ple_window(pa, ss.ple.w, cs);
         } catch (const std::exception& e) {

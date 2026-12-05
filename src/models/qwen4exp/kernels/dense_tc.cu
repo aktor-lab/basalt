@@ -1058,12 +1058,17 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
                (const uint8_t*) x, y, n_in, n_out, ncols, rs);
 }
 
-// the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
-// card takes the main card's path (the two paths round differently)
+// the one-tile path takes any shape up to max(plan_sms, 160) tiles (covering Flash-Next and 35B-A3B output
+// projections) when it fits in shared memory, independent of SM count so dense_tc matches mid_chain bitwise on every
+// Blackwell GPU (48..188 SMs). Q8_0 with n_in >= 4096 stays on launch_s<8,3,1,2> (KS=2) to match mid_chain's FO==8 path.
 template<int TYPE>
 bool one_ok(const void* w, int n_in, int n_out) {
+    if constexpr (TYPE == 8) {
+        if (n_in >= 4096) return false;
+    }
+    const int max_tiles = basalt::core::plan_sms() > 160 ? basalt::core::plan_sms() : 160;
     return ((uintptr_t) w & 15) == 0 && (n_in / 256) * Fmt<TYPE>::SB % 16 == 0 &&
-           (n_out + 15) / 16 <= basalt::core::plan_sms() && one_smem_bytes<TYPE, 24>(n_in) <= 99 * 1024;
+           (n_out + 15) / 16 <= max_tiles && one_smem_bytes<TYPE, 24>(n_in) <= 99 * 1024;
 }
 
 template<int TYPE, int NW>
@@ -1098,7 +1103,7 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
         launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
         return;
     }
-    const bool few = (n_out + 15) / 16 < sm_count();
+    const bool few = (n_out + 15) / 16 < (sm_count() > 161 ? sm_count() : 161);
     if (n_in % 1024 == 0 && few) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
     else launch_s<TYPE, 3, 1, 1>(w, x, y, n_in, n_out, ncols, s);
     }

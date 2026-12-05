@@ -254,7 +254,6 @@ int main(int argc, char** argv) {
     int dev = 0, sms = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const bool big = sms >= 160;   // the output projection has its one-tile kernel
     int bad = 0;
     auto ref_names_n = [](size_t n) { return n + 1; };
 
@@ -343,17 +342,11 @@ int main(int argc, char** argv) {
             std::vector<std::vector<std::vector<uint8_t>>> got(TM + 1);
             size_t tot = 0;
             std::vector<size_t> perk(outs.size() + 2, 0);
-            // the reference: today's kernels on the device's grid; a smaller grid, or a device whose output projection is not
-            // the one-tile kernel's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA).  A
-            // device without the one-tile output projection has another reduction order there: its comparison with today's
-            // kernels covers what comes before the output projection, the CPU reference below the projection itself.
-            const bool unf = gr == 0 && (big || w.to != 21);
+            // the reference: today's kernels on the device's grid; a smaller grid takes the mid chain on the device's
+            // grid (a tile's bits do not depend on its CTA). dense_tc and mid_chain share the exact reduction order on
+            // every Blackwell SM count (48..188 SMs), so all outputs including bo2 must match bitwise.
+            const bool unf = gr == 0;
             std::vector<bool> use(outs.size() + 2, true);
-            if (unf && !big)
-                for (size_t k = 0; k < outs.size(); ++k) {
-                    const std::string nm = outs[k].name;
-                    use[k] = nm == "mixed1" || nm == "qkv" || nm == "z" || nm == "h" || nm == "gate" || nm == "beta" || nm == "y";
-                }
             for (int T = 1; T <= TM; ++T) {
                 reset();
                 if (unf) run(w, T, alias, false, s);

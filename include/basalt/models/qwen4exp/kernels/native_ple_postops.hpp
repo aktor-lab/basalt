@@ -53,6 +53,9 @@ struct PleWindowArgs {
     const SegRow* segs = nullptr;
     float* scratch = nullptr;           ///< 2 * T * 10240 floats
     int T = 0;
+    /// Write the last row's advanced history back into `history`. False in verify windows, where commit writes
+    /// the kept row from `hist_snap`, so an uncommitted window leaves the session's history intact.
+    bool advance_history = true;
 };
 void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream);
 
