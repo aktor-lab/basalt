@@ -107,6 +107,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
         QfnSession& s = *ss[i];
+        if ((size_t) s.slot() < batch_won_.size()) batch_won_[(size_t) s.slot()] = 1;
         slots[i] = s.b_;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
             basalt::kernels::SamplerParams sp;

@@ -357,6 +357,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // fresh engine and run as one-row batch windows instead, which round differently: the same prompt would answer
     // differently after a batch round than before one.
     if (!r.others) slots_running_ = 1;
+    if ((size_t) b < batch_won_.size()) batch_won_[(size_t) b] = 0;   // a new part: its windows choose afresh
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.

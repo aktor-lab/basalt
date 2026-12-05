@@ -14,6 +14,10 @@ using basalt::model::Status;
 bool QfnEngine::solo_enter(int b, int64_t pos) {
     (void) pos;
     if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns)) return false;
+    // --deterministic-parity: a request that ran batch windows stays on them. A slot left alone when the others finish would
+    // otherwise move to the solo windows, which round differently on a partly resident model, at a point set by how many
+    // drafts each slot kept: DF2 and --spec 0 would then answer the same prompt differently near the end of a stream.
+    if (o.deterministic_parity && !turns && (size_t) b < batch_won_.size() && batch_won_[(size_t) b]) return false;
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
