@@ -742,8 +742,14 @@ def from_checkpoint(a) -> None:
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
+        dense_ck = ck
+        if a.dense_from:
+            dense_ck = C.Checkpoint(a.dense_from)
+            if (C.inference_kv(dense_ck) != C.inference_kv(ck)
+                    or Q4.Spec.from_text_config(dense_ck.text).kinds != Q4.Spec.from_text_config(ck.text).kinds):
+                die(f"--dense-from {a.dense_from}: model geometry differs from --checkpoint {a.checkpoint}")
         experts = None if is_dense else C.CheckpointExperts(ck)
-        dense_src = C.CheckpointDense(ck, q6k)
+        dense_src = C.CheckpointDense(dense_ck, q6k)
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
@@ -849,7 +855,8 @@ def from_checkpoint(a) -> None:
             for pn, ple in zip(ple_names, ples):
                 tens[pn] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
                             "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
-            ck_files = sorted(set(ck.shards) | {p for ple in ples for p in ple.paths})
+            ck_files = sorted(set(ck.shards) | (set(dense_ck.shards) if dense_ck is not ck else set())
+                              | {p for ple in ples for p in ple.paths})
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -889,6 +896,9 @@ def from_checkpoint(a) -> None:
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},
                           "transforms": {k: C.METHODS[k] for k in used}},
+                "dense_from": None if dense_ck is ck else {
+                    "dir": Path(a.dense_from).name,
+                    "config_sha256": hashlib.sha256((dense_ck.dir / "config.json").read_bytes()).hexdigest()},
                 "sections_from": None if base is None else {
                     "path": src.name, "size": src.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
@@ -1220,7 +1230,10 @@ def main():
                     help="an NVFP4, FP4-Local, or ERNIE-5.5 safetensors checkpoint: with --sections-from, the language model is read from it; "
                          "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
     ap.add_argument("--dense-q8-0", action="store_true",
-                    help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K")
+                    help="with a qwen4 --checkpoint (with or without --sections-from) or --exl3: Q8_0 projections instead of Q6_K")
+    ap.add_argument("--dense-from", metavar="DIR",
+                    help="with a qwen4 --checkpoint: read the non-expert dense tensors from DIR (e.g. a BF16 checkpoint) "
+                         "while repacking routed NVFP4 experts from --checkpoint")
     ap.add_argument("--stream-shards", action="store_true",
                     help="with --checkpoint and a deepseek41 --sections-from: shards arrive in file order and are deleted once used")
     ap.add_argument("--exl3", metavar="DIR",
@@ -1251,8 +1264,12 @@ def main():
     a = ap.parse_args()
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
+    if a.dense_from and not a.checkpoint:
+        ap.error("--dense-from needs a qwen4 --checkpoint")
+    if a.dense_from and not Path(a.dense_from).is_dir():
+        ap.error(f"missing input: {a.dense_from}")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
-                   or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
+                   or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k or a.dense_from):
         ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, --name, "
                          "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
@@ -1292,7 +1309,7 @@ def main():
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
     if a.requant_dense_q6k:
-        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
+        if a.sections_from or a.gguf or a.dense_q8_0 or a.dense_from or a.dry_run or a.dflash2:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
         return
@@ -1311,7 +1328,9 @@ def main():
     if a.sections_from and a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
-                     "--stream-shards, --workers and --force")
+                     "--dense-from, --stream-shards, --workers and --force")
+        if a.dense_from and checkpoint_model_type(Path(a.checkpoint)) not in Q4.TEXT_TYPES:
+            ap.error("--dense-from goes with a qwen4 --checkpoint")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
         if a.mtp_dense and not Path(a.mtp_dense).is_file():
@@ -1319,27 +1338,29 @@ def main():
         from_checkpoint(a)
         return
     if a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
-                or a.dry_run:
+        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
-                     "--experts-mxfp8, --mlp-nvfp4, --workers and --force")
+                     "--dense-q8-0, --dense-from, --experts-mxfp8, --mlp-nvfp4, --workers and --force")
+        if not Path(a.checkpoint).is_dir():
+            ap.error(f"missing input: {a.checkpoint}")
+        ck_type = checkpoint_model_type(Path(a.checkpoint))
+        if (a.dense_q8_0 or a.dense_from) and ck_type not in Q4.TEXT_TYPES:
+            ap.error("--dense-q8-0 and --dense-from go with a qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():
             ap.error(f"missing input: {a.drafter}")
         if a.dflash2 and not Path(a.dflash2).is_dir():
             ap.error(f"missing input: {a.dflash2}")
-        if not Path(a.checkpoint).is_dir():
-            ap.error(f"missing input: {a.checkpoint}")
-        if a.experts_mxfp8 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
+        if a.experts_mxfp8 and ck_type != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 checkpoint")
-        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
+        if a.mlp_nvfp4 and ck_type not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
-        if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
+        if ck_type in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
+        if ck_type == "inkling2_loop":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint; Inkling 2 uses --dflash2 or its built-in drafter")
             import checkpoint_inkling2 as I
@@ -1349,18 +1370,18 @@ def main():
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
-        if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
+        if ck_type == "ernie5_5_moe":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_ernie55 as E
             E.build(a, Job, fingerprint, die)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES:
+        if ck_type in Q4.TEXT_TYPES:
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             from_checkpoint(a)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
+        if ck_type == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return

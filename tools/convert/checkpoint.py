@@ -762,10 +762,11 @@ def front_matter(readme: pathlib.Path) -> dict:
     for line in lines[1:]:
         if line.strip() == "---":
             break
-        if line.startswith("- ") and key:
-            out.setdefault(key, []).append(line[2:].strip())
+        s = line.lstrip()
+        if s.startswith("- ") and key:
+            out.setdefault(key, []).append(s[2:].strip())
         elif ":" in line:
-            key, v = (s.strip() for s in line.split(":", 1))
+            key, v = (p.strip() for p in line.split(":", 1))
             if v:
                 out[key] = v
     return out

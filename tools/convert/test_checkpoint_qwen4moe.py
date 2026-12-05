@@ -430,5 +430,150 @@ class DensePackTest(unittest.TestCase):
                 C.CheckpointDense(C.Checkpoint(d))
 
 
+def build_enntity_mixed(d: Path, seed: int = 11):
+    """A tiny Qwen4-MoE checkpoint in Enntity/Qwen4-35B-A3B-NVFP4's mixed format:
+    per-expert NVFP4 + F32 input_scale, MXFP8 (F8_E4M3 + U8 UE8M0 per-32 scales) on GDN/QSA/shared projections,
+    FP8 PLE shards with a BF16 [1] weight_scale, and HF README front matter with 2-space indented tags."""
+    cfg = FIXTURE["base"]["config"]
+    spec = Q.Spec.from_text_config(cfg)
+    rng = np.random.default_rng(seed)
+    tens, exp_raw, mxfp8_vals = {}, {}, {}
+    ple = {PREFIX + f"layers.{l}.ple.ple_embedding." for l in spec.ple_layers}
+    mxfp8_suffixes = (
+        ".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight", ".linear_attn.out_proj.weight",
+        ".self_attn.q_proj.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".self_attn.o_proj.weight",
+        ".mlp.shared_expert.gate_proj.weight", ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.down_proj.weight",
+    )
+    ple_scale = bf16_round(np.array([0.005126953125], np.float32))
+    for p in ple:
+        tens[p + "ngram_embedding.weight_scale"] = ("BF16", (1,), bf16(ple_scale).tobytes())
+    for name, shape in spec.tensors().items():
+        if ".mlp.experts." in name:
+            rows, cols = shape
+            p = name[:-len("weight")]
+            w = rng.integers(0, 256, (rows, cols // 2), np.uint8)
+            sc = rng.integers(89, 113, (rows, cols // 16), np.uint8)
+            s2 = np.float32(0.00025 + 0.0001 * float(rng.random()))
+            inp = np.float32(0.006)
+            tens[p + "weight"] = ("U8", (rows, cols // 2), w.tobytes())
+            tens[p + "weight_scale"] = ("F8_E4M3", (rows, cols // 16), sc.tobytes())
+            tens[p + "weight_scale_2"] = ("F32", (), s2.tobytes())
+            tens[p + "input_scale"] = ("F32", (), inp.tobytes())
+            exp_raw[p] = (w, sc, s2)
+        elif name.endswith(mxfp8_suffixes):
+            rows, cols = shape
+            p = name[:-len("weight")]
+            codes = rng.integers(0, 0x7F, shape, np.uint8) | rng.integers(0, 2, shape, np.uint8) * np.uint8(0x80)
+            scales = rng.integers(113, 118, (rows, cols // 32), np.uint8)
+            tens[name] = ("F8_E4M3", shape, codes.tobytes())
+            tens[p + "weight_scale"] = ("U8", (rows, cols // 32), scales.tobytes())
+            mxfp8_vals[name] = C.E4M3[codes] * np.repeat(np.exp2(scales.astype(np.float32) - np.float32(127.0)), 32, axis=1)
+        elif any(name.startswith(x) for x in ple) and name.rsplit(".", 1)[1] in (
+                "layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
+            layer = int(name[len(PREFIX + "layers."):].split(".")[0])
+            t = spec.ple_layers.index(layer)
+            x = {"layer_multipliers": spec.ple_multipliers(t), "ngram_heads_vocab_sizes": spec.ple_head_vocab(t)[0],
+                 "ngram_heads_offsets": spec.ple_head_vocab(t)[1]}[name.rsplit(".", 1)[1]]
+            tens[name] = ("I64", shape, np.array(x, "<i8").tobytes())
+        elif any(name.startswith(x) for x in ple) and ".ngram_embedding.shard_" in name:
+            codes = rng.integers(0, 0x7F, shape, np.uint8) | rng.integers(0, 2, shape, np.uint8) * np.uint8(0x80)
+            tens[name] = ("F8_E4M3", shape, codes.tobytes())
+        else:
+            x = (rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
+            tens[name] = ("BF16", shape, bf16(x).tobytes())
+    write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+    (d / "config.json").write_text(json.dumps({"text_config": dict(cfg), "image_token_id": 7, "model_type": "qwen4_moe"}))
+    (d / "README.md").write_text("---\nlicense: apache-2.0\nbase_model: Qwen/Qwen4-35B-A3B\ntags:\n  - nvfp4\n  - mxfp8\n  - gptq\n---\n")
+    tokenizer_files(d, spec.vocab)
+    return spec, exp_raw, mxfp8_vals
+
+
+class EnntityMixedCheckpointTest(unittest.TestCase):
+    """Enntity/Qwen4-35B-A3B-NVFP4 (GPTQ NVFP4 routed experts + MXFP8 dense + FP8 PLE) standalone and --dense-from."""
+
+    def test_enntity_mixed_standalone_q6k_and_q8_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "enntity"
+            d.mkdir()
+            spec, exp_raw, mxfp8_vals = build_enntity_mixed(d)
+            for flag, want_proj_type in (([], "Q6_K"), (["--dense-q8-0"], "Q8_0")):
+                out = Path(tmp) / ("pack_q8.basalt" if flag else "pack_def.basalt")
+                run = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve().parent / "convert.py"),
+                     "--checkpoint", str(d), "--out", str(out), "--workers", "2", *flag],
+                    capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                mf = ModelFile(str(out))
+                meta = json.loads(mf.read("meta"))
+                # Indented YAML tags from README.md are preserved
+                self.assertEqual(meta["gguf_kv"]["general.tags"], ["nvfp4", "mxfp8", "gptq"])
+                # MXFP8 dense projections were decoded natively and quantized once to Q6_K or Q8_0
+                dense_from = meta["checkpoint"]["dense"]["from"]
+                self.assertIn("mxfp8 (E4M3 codes, one E8M0 scale per 32 values)", dense_from)
+                q_info = meta["tensors"]["blk.3.attn_q.weight"]
+                self.assertEqual(q_info["type"], want_proj_type)
+                gguf = mf.read("gguf")
+                got_q = gguf[q_info["offset"]:q_info["offset"] + q_info["bytes"]]
+                src_q = mxfp8_vals[PREFIX + "layers.3.self_attn.q_proj.weight"].reshape(-1)
+                self.assertEqual(got_q, S.q6_k(src_q) if want_proj_type == "Q6_K" else S.q8_0(src_q))
+                self.assertIsNone(meta["checkpoint"]["dense_from"])
+                # Routed NVFP4 experts are repacked losslessly (exact codes, scales, and weight_scale_2 tail)
+                exp_bytes = mf.read("experts")
+                ex = C.CheckpointExperts(C.Checkpoint(d))
+                for l, e in ((0, 0), (spec.layers - 1, spec.experts - 1)):
+                    base = (l * spec.experts + e) * ex.blob
+                    p = PREFIX + f"layers.{l}.mlp.experts.{e}."
+                    want_parts = [C.nvfp4_rows(exp_raw[p + r + "."][0], exp_raw[p + r + "."][1]).tobytes() for r in ex.ROLES]
+                    want_tail = np.array([exp_raw[p + r + "."][2] for r in ex.ROLES] + [0.0], "<f4").tobytes()
+                    self.assertEqual(exp_bytes[base:base + ex.blob], b"".join(want_parts) + want_tail)
+
+    def test_dense_from_pairs_nvfp4_experts_with_bf16_dense(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            enntity_dir, bf16_dir = Path(tmp) / "enntity", Path(tmp) / "bf16"
+            enntity_dir.mkdir()
+            bf16_dir.mkdir()
+            spec, exp_raw, _ = build_enntity_mixed(enntity_dir, seed=11)
+            _, bf16_vals = build(bf16_dir, seed=29, experts="bf16")
+            out = Path(tmp) / "hybrid.basalt"
+            run = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent / "convert.py"),
+                 "--checkpoint", str(enntity_dir), "--dense-from", str(bf16_dir),
+                 "--dense-q8-0", "--out", str(out), "--workers", "2"],
+                capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            mf = ModelFile(str(out))
+            meta = json.loads(mf.read("meta"))
+            self.assertEqual(meta["checkpoint"]["dense_from"]["dir"], "bf16")
+            self.assertEqual(list(meta["checkpoint"]["dense"]["from"].keys()), ["bf16"])
+            # Experts come losslessly from enntity_dir (NOT bf16_dir)
+            exp_bytes = mf.read("experts")
+            ex = C.CheckpointExperts(C.Checkpoint(enntity_dir))
+            p0 = PREFIX + "layers.0.mlp.experts.0."
+            want0 = b"".join(C.nvfp4_rows(exp_raw[p0 + r + "."][0], exp_raw[p0 + r + "."][1]).tobytes() for r in ex.ROLES)
+            want0 += np.array([exp_raw[p0 + r + "."][2] for r in ex.ROLES] + [0.0], "<f4").tobytes()
+            self.assertEqual(exp_bytes[:ex.blob], want0)
+            # Dense projection comes directly from bf16_dir (exact Q8_0 match)
+            q_info = meta["tensors"]["blk.3.attn_q.weight"]
+            gguf = mf.read("gguf")
+            got_q = gguf[q_info["offset"]:q_info["offset"] + q_info["bytes"]]
+            want_q = S.q8_0(bf16_vals[PREFIX + "layers.3.self_attn.q_proj.weight"].reshape(-1))
+            self.assertEqual(got_q, want_q)
+
+    def test_dense_from_refuses_mismatched_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            enntity_dir, other_dir = Path(tmp) / "enntity", Path(tmp) / "dense"
+            enntity_dir.mkdir()
+            other_dir.mkdir()
+            build_enntity_mixed(enntity_dir)
+            build(other_dir, "dense")
+            run = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent / "convert.py"),
+                 "--checkpoint", str(enntity_dir), "--dense-from", str(other_dir),
+                 "--out", str(Path(tmp) / "bad.basalt"), "--workers", "2"],
+                capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("geometry differs", run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
