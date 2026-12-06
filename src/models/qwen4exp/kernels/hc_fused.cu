@@ -1718,11 +1718,15 @@ constexpr int BATCH_NSLOT = 8;
 #ifndef HC_BATCH_SPLIT
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
 #define HC_BATCH_SPLIT 2
+#define HC_BATCH_LO_SPLIT 1
 #else
 #define HC_BATCH_SPLIT 4
+#define HC_BATCH_LO_SPLIT 4
 #endif
 #endif
 constexpr int BATCH_SPLIT = HC_BATCH_SPLIT;
+constexpr int BATCH_LO_SPLIT = HC_BATCH_LO_SPLIT;
+static_assert(MAXT % BATCH_LO_SPLIT == 0, "BATCH_LO_SPLIT must divide MAXT");
 constexpr int BATCH_NRT_NO_PUB = 65;   // 256/65 = 3 for r=0 (spare row for w_gate_sh -> 4 == RT_MAX_ROWS), max 4 rows/CTA
 static_assert(NE / BATCH_NRT_NO_PUB < RT_MAX_ROWS && (NE + BATCH_NRT_NO_PUB - 1) / BATCH_NRT_NO_PUB <= RT_MAX_ROWS,
               "BATCH_NRT_NO_PUB geometry");
@@ -1755,13 +1759,14 @@ struct HcBatchedLaunch {
     int nb;
     int slot;
     int early;
+    int pack_rt;
     float* cnp;
     float* cns;
     uint4* lo_u4;
     float* t10_dummy;
     float* t10_scratch;
     unsigned long long* lg64;
-    TmaDesc tm[6];
+    alignas(64) TmaDesc tm[6];
 };
 static_assert(offsetof(HcBatchedLaunch, tm) % 64 == 0, "batched TMA descriptors must be 64-byte aligned");
 
@@ -1993,10 +1998,10 @@ __global__ void __launch_bounds__(THREADS, 2) hc_fused_batched_kernel(const __gr
     const int s_up = tiles < BATCH_SPLIT ? tiles : BATCH_SPLIT;
     const int s_rt = tiles < BATCH_SPLIT ? tiles : BATCH_SPLIT;
     const int n_dn = s_dn * WIDE_ND;
-    const int n_lo = tiles == 1 ? a.T : tiles;
-    const int lo_target = tiles == 1 ? a.T : 1;
+    const int n_lo = tiles == 1 ? a.T : tiles * BATCH_LO_SPLIT;
+    const int lo_target = tiles == 1 ? a.T : BATCH_LO_SPLIT;
     const int n_up = s_up * nu;
-    const int nrt = a.pub_ctr == nullptr ? BATCH_NRT_NO_PUB : NRT;
+    const int nrt = (a.pub_ctr == nullptr && L.pack_rt) ? BATCH_NRT_NO_PUB : NRT;
     const int n_rt = a.w_router != nullptr ? s_rt * nrt : 0;
     const int n_t10 = a.w_router != nullptr ? tiles : 0;
     const int it_lo = n_dn;
@@ -2084,15 +2089,19 @@ __global__ void __launch_bounds__(THREADS, 2) hc_fused_batched_kernel(const __gr
             if (cn_bars) dn_ph ^= 1u;
         } else if (item < it_up) {
             const int li = item - it_lo;
-            const int tile = tiles == 1 ? 0 : li;
+            const int tile = tiles == 1 ? 0 : li / BATCH_LO_SPLIT;
             const int first = tile * MAXT;
-            const int tk0 = tiles == 1 ? li : 0;
-            const int ntok = tiles == 1 ? 1 : min(MAXT, a.T - first);
+            const int tile_cnt = min(MAXT, a.T - first);
+            constexpr int LO_PER = MAXT / BATCH_LO_SPLIT;
+            const int tk0 = tiles == 1 ? li : (li - tile * BATCH_LO_SPLIT) * LO_PER;
+            const int ntok = tiles == 1 ? 1 : max(0, min(LO_PER, tile_cnt - tk0));
             cta_wait(&sy->down[tile].v, (unsigned) WIDE_ND, tid, false);
-            const float* const cnp_t = L.cnp + (size_t) tile * BATCH_CN_TILE_STRIDE;
-            const float* const cns_t = cnp_t + CN_PART;
-            uint4* const lo_u4_t = L.lo_u4 + (size_t) tile * MAXT * (LR / 4);
-            cn_lo_single_pass(a, cnp_t, cns_t, lo_u4_t, s_rsv8, tid, first, tk0, ntok);
+            if (ntok > 0) {
+                const float* const cnp_t = L.cnp + (size_t) tile * BATCH_CN_TILE_STRIDE;
+                const float* const cns_t = cnp_t + CN_PART;
+                uint4* const lo_u4_t = L.lo_u4 + (size_t) tile * MAXT * (LR / 4);
+                cn_lo_single_pass(a, cnp_t, cns_t, lo_u4_t, s_rsv8, tid, first, tk0, ntok);
+            }
             cta_signal(&sy->lo[tile].v, tid);
         } else if (item < it_rt) {
             const int up_i = item - it_up;
@@ -2715,6 +2724,7 @@ static bool hc_fused_read_batched(const HcFusedArgs& a, void* stream, int batche
     L.slot = g_batched_slot;
     g_batched_slot = (g_batched_slot + 1) % BATCH_NSLOT;
     L.early = a.next_early ? 1 : 0;
+    L.pack_rt = (d.sms <= 96) ? 1 : 0;
     L.cnp = d.batch_cn + (size_t) L.slot * BATCH_CN_SLOT;
     L.cns = L.cnp + CN_PART;
     L.lo_u4 = d.batch_lo_u4 + (size_t) L.slot * BATCH_LO4_SLOT;
