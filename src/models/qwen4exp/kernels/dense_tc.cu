@@ -1764,6 +1764,11 @@ static int dense_tc_mtile_mode() {
     return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", 0.0);
 }
 
+static int dense_tc_mtile_min_ncols() {
+    const int v = (int) basalt::core::exp_flag("dense_tc_mtile_min_ncols", (double) (kMaxCols + 1));
+    return v > kMaxCols ? v : (kMaxCols + 1);
+}
+
 template<int TYPE, int G_W>
 void launch_mtile_gw(const void* w, const void* x, float* y, int n_in, int n_out, int ncols,
                      const dense_tc_mtile::LaunchPlan& plan, bool is_one, cudaStream_t s) {
@@ -1974,7 +1979,8 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
-    const int mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    const int raw_mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    const int mtile_mode = (raw_mtile_mode != 0 && ncols >= dense_tc_mtile_min_ncols()) ? raw_mtile_mode : 0;
     if (mtile_mode != 0) {
         if (!dense_tc_supported(type, n_in, n_out, w) || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
             ((uintptr_t) x & 3) != 0) {
@@ -2065,7 +2071,8 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
-    const int mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    const int raw_mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    const int mtile_mode = (raw_mtile_mode != 0 && ncols >= dense_tc_mtile_min_ncols()) ? raw_mtile_mode : 0;
     if (mtile_mode != 0) {
         if (!dense_tc_pair_supported(t0, t1, n_in) || n_out0 < 1 || n_out1 < 1 || ((uintptr_t) w0 & 15) != 0 ||
             ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
