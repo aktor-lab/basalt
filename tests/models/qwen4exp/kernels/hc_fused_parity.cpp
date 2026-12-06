@@ -10,6 +10,7 @@
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
@@ -65,6 +66,12 @@ int main(int argc, char** argv) {
         else if (a == "--stress" && i + 1 < argc) stress = std::atoi(argv[++i]);
         else if (a == "--check-only") check_only = true;
         else if (a == "--block" && i + 1 < argc) block_list = argv[++i];
+        else if (a == "--exp" && i + 1 < argc) {
+            const std::string kv = argv[++i];
+            const size_t eq = kv.find('=');
+            if (eq != std::string::npos)
+                basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.substr(eq + 1).c_str());
+        }
         else pos.push_back(a);
     }
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
