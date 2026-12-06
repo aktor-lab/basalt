@@ -14,6 +14,10 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
+#ifndef FZ_DEV_ONLY
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc_mtile_plan.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1020,6 +1024,785 @@ static void opt_in_check(cudaError_t e, const char* who) {
 // The live configuration: DEC_DTC2 2 | 4 | 8 | 16 and DEC_PAIR 2 | 4 | 16 (see src/core/verify/).
 constexpr int g_pair = 22;
 
+// --------------------------------------------------------------------------------------------------------------------
+// Batched M-tiling (BM = 16, 32, 64) with 4-stage 512-value chunk pipeline and <= 49,152 B SMEM (2 CTAs/SM on sm_120),
+// gated by --exp dense_tc_mtile_2cta=1 (default 0; ncols <= 8 stays on the baseline path).
+// --------------------------------------------------------------------------------------------------------------------
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void load_x_col_group(const uint8_t* __restrict__ x_base, int cols_rem, int cg, int k,
+                                                 int nb32, int g, int t, uint32_t& b0, uint32_t& b1, float (&d8)[2]) {
+    const int cols = cols_rem - 8 * cg;
+    const uint8_t* xcg = x_base + (size_t) (8 * cg) * (size_t) nb32 * kQ81;
+    b0 = 0;
+    b1 = 0;
+    if (g < cols) {
+        const uint8_t* xb = xcg + ((size_t) g * nb32 + k) * kQ81;
+        b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+        b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+    }
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int col = 2 * t + e;
+        d8[e] = col < cols
+                    ? __low2float(__ldg(reinterpret_cast<const half2*>(xcg + ((size_t) col * nb32 + k) * kQ81)))
+                    : 0.0f;
+    }
+}
+
+// Dequantizes one half-super-block (4 blocks of 32 values, 16 rows) ONCE from SMEM and multiplies against G_W groups
+// of 8 activation columns, preserving each column's exact FP32 accumulation order.
+template<int TYPE, int G_W>
+__device__ __forceinline__ void half_sb_terms_multi(float (&acc)[G_W][4], const uint8_t* const (&p)[2], int n, int g,
+                                                    int t, const uint8_t* __restrict__ x_base, int cols_rem, int k_base,
+                                                    int nb32, const uint32_t* grid = nullptr) {
+    if constexpr (TYPE == 12 || TYPE == 13) {
+        uint32_t hw[2][2], sw[2][3];
+        float2 dm[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if constexpr (TYPE == 13) {
+                hw[h][0] = ld32(p[h] + 16 + 4 * t);
+                hw[h][1] = ld32(p[h] + 32 + 4 * t);
+            }
+            sw[h][0] = ld32(p[h] + 4);
+            sw[h][1] = ld32(p[h] + 8);
+            sw[h][2] = (n != 0) ? ld32(p[h] + 12) : 0u;
+            dm[h] = __half22float2(*reinterpret_cast<const half2*>(p[h]));
+        }
+#pragma unroll
+        for (int pp = 0; pp < 2; ++pp) {
+            uint32_t qw0[2], qw1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* qs = p[h] + (TYPE == 12 ? 16 : 48) + 64 * n + 32 * pp;
+                qw0[h] = ld32(qs + 4 * t);
+                qw1[h] = ld32(qs + 16 + 4 * t);
+            }
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int i = 2 * pp + sub, j = 4 * n + i, sh = 4 * sub;
+                uint32_t lo[2], hi[2];
+                float f1[2], f2[2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    lo[h] = (qw0[h] >> sh) & 0x0f0f0f0fu;
+                    hi[h] = (qw1[h] >> sh) & 0x0f0f0f0fu;
+                    if constexpr (TYPE == 13) {
+                        lo[h] |= ((hw[h][0] >> j) & 0x01010101u) << 4;
+                        hi[h] |= ((hw[h][1] >> j) & 0x01010101u) << 4;
+                    }
+                    int sc, m;
+                    if (n == 0) {
+                        sc = byte_of(sw[h][0], i) & 63;
+                        m = byte_of(sw[h][1], i) & 63;
+                    } else {
+                        sc = (byte_of(sw[h][2], i) & 0xF) | ((byte_of(sw[h][0], i) >> 6) << 4);
+                        m = (byte_of(sw[h][2], i) >> 4) | ((byte_of(sw[h][1], i) >> 6) << 4);
+                    }
+                    f1[h] = dm[h].x * (float) sc;
+                    f2[h] = dm[h].y * (float) m;
+                }
+#pragma unroll
+                for (int cg = 0; cg < G_W; ++cg) {
+                    if (8 * cg >= cols_rem) break;
+                    uint32_t b0, b1;
+                    float d8[2];
+                    load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                    int d[4];
+                    mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+                    int is = __dp4a(0x01010101, (int) b0, __dp4a(0x01010101, (int) b1, 0));
+                    is += __shfl_xor_sync(0xffffffffu, is, 1);
+                    is += __shfl_xor_sync(0xffffffffu, is, 2);
+                    const int isum[2] = {__shfl_sync(0xffffffffu, is, 8 * t), __shfl_sync(0xffffffffu, is, 8 * t + 4)};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        acc[cg][q] += d8[q & 1] * (f1[q >> 1] * (float) d[q] - f2[q >> 1] * (float) isum[q & 1]);
+                }
+            }
+        }
+    } else if constexpr (TYPE == 14) {
+        uint32_t lw[2][4], hw[2][2], sw[2][2];
+        float dd[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* ql = p[h] + 64 * n;
+            const uint8_t* qh = p[h] + 128 + 32 * n;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) lw[h][i] = ld32_b2(ql + 16 * i + 4 * t);
+            hw[h][0] = ld32_b2(qh + 4 * t);
+            hw[h][1] = ld32_b2(qh + 16 + 4 * t);
+            sw[h][0] = ld32_b2(p[h] + 192 + 8 * n);
+            sw[h][1] = ld32_b2(p[h] + 196 + 8 * n);
+            dd[h] = __half2float(*reinterpret_cast<const __half*>(p[h] + 208));
+        }
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int sh = 4 * (i >> 1), sq = 2 * i, li = 2 * (i & 1);
+            uint32_t lo[2], hi[2];
+            int sc0[2], sc1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                lo[h] = __vsub4(((lw[h][li] >> sh) & 0x0f0f0f0fu) | (((hw[h][0] >> sq) & 0x03030303u) << 4),
+                                0x20202020u);
+                hi[h] = __vsub4(((lw[h][li + 1] >> sh) & 0x0f0f0f0fu) | (((hw[h][1] >> sq) & 0x03030303u) << 4),
+                                0x20202020u);
+                sc0[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1));
+                sc1[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1) + 1);
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int e0[4], e1[4];
+                mma_k16(e0, lo[0], lo[1], b0);
+                mma_k16(e1, hi[0], hi[1], b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    part[cg][q] += d8[q & 1] * (float) (sc0[q >> 1] * e0[q] + sc1[q >> 1] * e1[q]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dd[q >> 1] * part[cg][q];
+        }
+    } else if constexpr (TYPE == 11) {
+        uint32_t qw[2][2], hw[2][2], sc[2][2];
+        float dd[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            qw[h][0] = ld32_b2(p[h] + 32 + 32 * n + 4 * t);
+            qw[h][1] = ld32_b2(p[h] + 48 + 32 * n + 4 * t);
+            hw[h][0] = ld32_b2(p[h] + 4 * t);
+            hw[h][1] = ld32_b2(p[h] + 16 + 4 * t);
+            const uint32_t a0 = ld32_b2(p[h] + 96), a1 = ld32_b2(p[h] + 100), a2 = ld32_b2(p[h] + 104);
+            sc[h][0] = ((n ? a0 >> 4 : a0) & 0x0f0f0f0fu) | (((a2 >> (4 * n)) & 0x03030303u) << 4);
+            sc[h][1] = ((n ? a1 >> 4 : a1) & 0x0f0f0f0fu) | (((a2 >> (4 * n + 2)) & 0x03030303u) << 4);
+            dd[h] = __half2float(*reinterpret_cast<const __half*>(p[h] + 108));
+        }
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            int sc0[2], sc1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                lo[h] = __vsub4(((qw[h][0] >> (2 * i)) & 0x03030303u) | (((hw[h][0] >> j) & 0x01010101u) << 2),
+                                0x04040404u);
+                hi[h] = __vsub4(((qw[h][1] >> (2 * i)) & 0x03030303u) | (((hw[h][1] >> j) & 0x01010101u) << 2),
+                                0x04040404u);
+                sc0[h] = byte_of(sc[h][i >> 1], 2 * (i & 1)) - 32;
+                sc1[h] = byte_of(sc[h][i >> 1], 2 * (i & 1) + 1) - 32;
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int e0[4], e1[4];
+                mma_k16(e0, lo[0], lo[1], b0);
+                mma_k16(e1, hi[0], hi[1], b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    part[cg][q] += d8[q & 1] * (float) (sc0[q >> 1] * e0[q] + sc1[q >> 1] * e1[q]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dd[q >> 1] * part[cg][q];
+        }
+    } else if constexpr (TYPE == 8) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            float dw[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h] + 34 * j;
+                dw[h] = __half2float(*reinterpret_cast<const __half*>(bp));
+                lo[h] = (i & 1) ? ld32(bp + 2 + 4 * t) : ld32_b2(bp + 2 + 4 * t);
+                hi[h] = (i & 1) ? ld32(bp + 18 + 4 * t) : ld32_b2(bp + 18 + 4 * t);
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int d[4];
+                mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[cg][q] += d8[q & 1] * (dw[q >> 1] * (float) d[q]);
+            }
+        }
+    } else if constexpr (TYPE == 42) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            float dw[2];
+            uint32_t qb[2][2][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h] + 18 * (2 * n + b);
+                dw[h] = __half2float(*reinterpret_cast<const __half*>(bp));
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    qb[h][k][0] = bp[2 + 8 * k + t];
+                    qb[h][k][1] = bp[6 + 8 * k + t];
+                }
+            }
+            float part[G_W][4];
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int i = 2 * b + k;
+                uint32_t v[2][2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const uint32_t q = qb[h][k][e];
+                        v[h][e] = __vsub4((q | q << 6 | q << 12 | q << 18) & 0x03030303u, 0x01010101u);
+                    }
+#pragma unroll
+                for (int cg = 0; cg < G_W; ++cg) {
+                    if (8 * cg >= cols_rem) break;
+                    uint32_t b0, b1;
+                    float d8[2];
+                    load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                    int d[4];
+                    mma_k32(d, v[0][0], v[1][0], v[0][1], v[1][1], b0, b1);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) part[cg][q] += d8[q & 1] * (float) d[q];
+                }
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[cg][q] += dw[q >> 1] * part[cg][q];
+            }
+        }
+    } else if constexpr (TYPE == 21) {
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+        float dw[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) dw[h] = __half2float(*reinterpret_cast<const __half*>(p[h]));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int ib = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            int ls[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h];
+                const uint32_t qh = bp[66 + ib];
+                const uint32_t sg = ld32_b2(bp + 74 + 4 * ib);
+                lo[h] = iq3s_signed(grid[bp[2 + 8 * ib + t] | (((qh >> t) & 1u) << 8)], (sg >> (4 * t)) & 15u);
+                hi[h] = iq3s_signed(grid[bp[6 + 8 * ib + t] | (((qh >> (4 + t)) & 1u) << 8)], (sg >> (16 + 4 * t)) & 15u);
+                ls[h] = 1 + 2 * ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 0x0F);
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int d[4];
+                mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[cg][q] += d8[q & 1] * (float) (d[q] * ls[q >> 1]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dw[q >> 1] * part[cg][q];
+        }
+    } else {
+        const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
+        const uint32_t q_t0 = tbl[0], q_t1 = tbl[1], q_t2 = tbl[2], q_t3 = tbl[3];
+        int sl[2], shh[2];
+        float dw[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            sl[h] = *reinterpret_cast<const uint16_t*>(p[h] + 4 + 2 * n);
+            shh[h] = *reinterpret_cast<const uint16_t*>(p[h] + 2);
+            dw[h] = __half2float(*reinterpret_cast<const __half*>(p[h]));
+        }
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            int ls[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t qwi = ld32(p[h] + 8 + 16 * j + 4 * t);
+                const uint2 v = iq4_lookup(qwi, q_t0, q_t1, q_t2, q_t3);
+                lo[h] = v.x;
+                hi[h] = v.y;
+                ls[h] = (((sl[h] >> (4 * i)) & 0xf) | (((shh[h] >> (2 * j)) & 3) << 4)) - 32;
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int d[4];
+                mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[cg][q] += d8[q & 1] * (float) (d[q] * ls[q >> 1]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dw[q >> 1] * part[cg][q];
+        }
+    }
+}
+
+// Single-matrix batched M-tiling block: 256 threads (2 M-halves x 4 hb warps), 4-stage 512-value chunk ring,
+// <= 49,152 B dynamic SMEM (2 CTAs/SM on sm_120). Matches dense_tc_one_block<TYPE, 24> (is_one=true) or
+// dense_tc_tile_block<TYPE> (is_one=false) bit-for-bit for every column.
+template<int TYPE, int G_W>
+__device__ __forceinline__ void dense_tc_mtile_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
+                                                     const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
+                                                     int n_out, int ncols, int nm_tiles, bool is_one) {
+    constexpr int S = dense_tc_mtile::kStages;
+    constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
+    constexpr int RS = dense_tc_mtile::chunk_row_stride(SB), SLOT = 16 * RS, NU = RS / 16;
+    constexpr int BM_HALF = 8 * G_W, BM = 16 * G_W, WS = 16 * BM_HALF;
+    uint8_t* ring = smem;
+    float* red = reinterpret_cast<float*>(smem + S * SLOT);
+    uint32_t* grid = reinterpret_cast<uint32_t*>(smem + S * SLOT + dense_tc_mtile::red_bytes(G_W));
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int mg = wp >> 2, hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const size_t row_bytes = (size_t) (n_in / 256) * SB;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int ntiles = (n_out + 15) / 16;
+    const int total_work = ntiles * nm_tiles;
+    const int mine = blk < total_work ? (total_work - 1 - blk) / nblk + 1 : 0;
+    const int nunits = mine * nchunk;
+
+    if constexpr (TYPE == 21)
+        for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
+
+    int p_iter = 0, p_k = 0;
+    auto issue_next = [&](int slot_idx) {
+        const int work_idx = blk + p_iter * nblk;
+        const int tile = work_idx / nm_tiles;
+        const int c = is_one ? dense_tc_mtile::one_chunk_of(p_k, nchunk) : p_k;
+        uint8_t* dst = ring + slot_idx * SLOT;
+        for (int q = tid; q < 16 * NU; q += 256) {
+            const int r = q / NU, k16 = q - r * NU;
+            const int row = min(tile * 16 + r, n_out - 1);
+            const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
+            const uintptr_t a0 = src & ~(uintptr_t) 15;
+            if (k16 * 16 < (int) (src - a0) + CB)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k16)), "l"(a0 + 16 * k16)
+                             : "memory");
+        }
+        if (++p_k == nchunk) {
+            p_k = 0;
+            ++p_iter;
+        }
+    };
+    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+
+#pragma unroll
+    for (int q = 0; q < S - 1; ++q) {
+        if (q < nunits) issue_next(q);
+        commit();
+    }
+    pdl_wait();
+    if (nunits == 0) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    float a0[G_W][4], a1[G_W][4];
+#pragma unroll
+    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) a0[cg][q] = a1[cg][q] = 0.0f;
+
+    int iter = 0, k = 0;
+    int tile = blk / nm_tiles;
+    int m_cta_base = (blk - tile * nm_tiles) * BM;
+    int cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+    const uint8_t* x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+
+    for (int u = 0; u < nunits; ++u) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
+        __syncthreads();
+        if (u + S - 1 < nunits) issue_next((u + S - 1) & (S - 1));
+        commit();
+
+        int j_one = 0;
+        const int c = is_one ? dense_tc_mtile::one_chunk_of(k, nchunk, &j_one) : k;
+        const int row0 = tile * 16;
+        const int rA = min(row0 + g, n_out - 1), rB = min(row0 + g + 8, n_out - 1);
+        const uint8_t* slot = ring + (u & (S - 1)) * SLOT;
+        const uint8_t* const p[2] = {
+            slot + g * RS + ((uintptr_t) (w + (size_t) rA * row_bytes + (size_t) c * CB) & 15) + sbi * SB,
+            slot + (g + 8) * RS + ((uintptr_t) (w + (size_t) rB * row_bytes + (size_t) c * CB) & 15) + sbi * SB};
+
+        if (cols_rem > 0) {
+            const bool use_a1 = !is_one && ((c & 1) != 0);
+            float cur[G_W][4];
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) cur[cg][q] = use_a1 ? a1[cg][q] : a0[cg][q];
+            half_sb_terms_multi<TYPE, G_W>(cur, p, n, g, t, x_base, cols_rem, 16 * c + 4 * hb, nb32, grid);
+            if (is_one) {
+                if (c + 6 >= nchunk) {
+#pragma unroll
+                    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            a1[cg][q] = (j_one == 0) ? cur[cg][q] : (a1[cg][q] + cur[cg][q]);
+                            a0[cg][q] = 0.0f;
+                        }
+                } else {
+#pragma unroll
+                    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) a0[cg][q] = cur[cg][q];
+                }
+            } else {
+#pragma unroll
+                for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        if (use_a1) a1[cg][q] = cur[cg][q];
+                        else a0[cg][q] = cur[cg][q];
+                    }
+            }
+        }
+
+        if (++k == nchunk) {
+            float* rw = red + wp * WS;
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                const float v0 = is_one ? (nchunk < 6 ? a1[cg][0] + 0.0f : a1[cg][0]) : (a0[cg][0] + a1[cg][0]);
+                const float v1 = is_one ? (nchunk < 6 ? a1[cg][1] + 0.0f : a1[cg][1]) : (a0[cg][1] + a1[cg][1]);
+                const float v2 = is_one ? (nchunk < 6 ? a1[cg][2] + 0.0f : a1[cg][2]) : (a0[cg][2] + a1[cg][2]);
+                const float v3 = is_one ? (nchunk < 6 ? a1[cg][3] + 0.0f : a1[cg][3]) : (a0[cg][3] + a1[cg][3]);
+                rw[g * BM_HALF + 8 * cg + 2 * t] = v0;
+                rw[g * BM_HALF + 8 * cg + 2 * t + 1] = v1;
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t] = v2;
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t + 1] = v3;
+                a0[cg][0] = a0[cg][1] = a0[cg][2] = a0[cg][3] = 0.0f;
+                a1[cg][0] = a1[cg][1] = a1[cg][2] = a1[cg][3] = 0.0f;
+            }
+            if (u == nunits - 1) pdl_launch_dependents();
+            __syncthreads();
+#pragma unroll
+            for (int e = 0; e < G_W; ++e) {
+                const int idx = tid + e * 256;
+                const int row = idx & 15;
+                const int col_in_cta = idx >> 4;
+                const int col = m_cta_base + col_in_cta;
+                if (col < ncols && row0 + row < n_out) {
+                    const int mg_out = col_in_cta >= BM_HALF ? 1 : 0;
+                    const int col_local = col_in_cta - mg_out * BM_HALF;
+                    const float* rr = red + (mg_out * 4) * WS + row * BM_HALF + col_local;
+                    y[(size_t) col * n_out + row0 + row] = (rr[0] + rr[WS]) + (rr[2 * WS] + rr[3 * WS]);
+                }
+            }
+            k = 0;
+            if (++iter < mine) {
+                const int work_idx = blk + iter * nblk;
+                tile = work_idx / nm_tiles;
+                m_cta_base = (work_idx - tile * nm_tiles) * BM;
+                cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+                x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+// Pair-matrix batched M-tiling block: 256 threads (2 M-halves x 4 hb warps), 4-stage 512-value chunk ring,
+// <= 49,152 B dynamic SMEM (2 CTAs/SM on sm_120). Matches dense_tc_pair_block bit-for-bit for every column.
+template<int G_W, bool LQ>
+__device__ __forceinline__ void dense_tc_pair_mtile_block(int blk, int nblk, uint8_t* smem, const PairMat& m0,
+                                                          const PairMat& m1, const uint8_t* __restrict__ x, int n_in,
+                                                          int ncols, int nm_tiles) {
+    constexpr int S = dense_tc_mtile::kStages;
+    constexpr int BM_HALF = 8 * G_W, BM = 16 * G_W, WS = 16 * BM_HALF;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int mg = wp >> 2, hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int slot_bytes = 16 * max(dense_tc_mtile::chunk_row_stride(pair_sb<LQ>(m0.type)),
+                                    dense_tc_mtile::chunk_row_stride(pair_sb<LQ>(m1.type)));
+    uint8_t* ring = smem;
+    float* red = reinterpret_cast<float*>(smem + (size_t) S * slot_bytes);
+    uint32_t* grid = reinterpret_cast<uint32_t*>(smem + (size_t) S * slot_bytes + dense_tc_mtile::red_bytes(G_W));
+    const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
+    const int total_work = ntiles * nm_tiles;
+    const int mine = blk < total_work ? (total_work - 1 - blk) / nblk + 1 : 0;
+    const int nunits = mine * nchunk;
+
+    if (m0.type == 21 || m1.type == 21)
+        for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
+
+    int p_iter = 0, p_k = 0;
+    auto issue_next = [&](int slot_idx) {
+        const int work_idx = blk + p_iter * nblk;
+        const int tile = work_idx / nm_tiles;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int lt = second ? tile - nt0 : tile;
+        const int sb = pair_sb<LQ>(m.type);
+        const int rs = dense_tc_mtile::chunk_row_stride(sb);
+        const int cb = 2 * sb;
+        const int nu = rs >> 4;
+        const size_t row_bytes = (size_t) (n_in / 256) * sb;
+        uint8_t* dst = ring + (size_t) slot_idx * slot_bytes;
+        for (int q = tid; q < 16 * nu; q += 256) {
+            const int r = q / nu, k16 = q - r * nu;
+            const int row = min(lt * 16 + r, m.n_out - 1);
+            const uintptr_t src = (uintptr_t) (m.w + (size_t) row * row_bytes + (size_t) p_k * cb);
+            const uintptr_t a0 = src & ~(uintptr_t) 15;
+            if (k16 * 16 < (int) (src - a0) + cb)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * rs + 16 * k16)), "l"(a0 + 16 * k16)
+                             : "memory");
+        }
+        if (++p_k == nchunk) {
+            p_k = 0;
+            ++p_iter;
+        }
+    };
+    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+
+#pragma unroll
+    for (int q = 0; q < S - 1; ++q) {
+        if (q < nunits) issue_next(q);
+        commit();
+    }
+    pdl_wait();
+    if (nunits == 0) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    float a0[G_W][4], a1[G_W][4];
+#pragma unroll
+    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) a0[cg][q] = a1[cg][q] = 0.0f;
+
+    int iter = 0, c = 0;
+    int tile = blk / nm_tiles;
+    int m_cta_base = (blk - tile * nm_tiles) * BM;
+    int cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+    const uint8_t* x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+
+    for (int u = 0; u < nunits; ++u) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
+        __syncthreads();
+        if (u + S - 1 < nunits) issue_next((u + S - 1) & (S - 1));
+        commit();
+
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int row0 = (second ? tile - nt0 : tile) * 16;
+        const int sb = pair_sb<LQ>(m.type);
+        const int rs = dense_tc_mtile::chunk_row_stride(sb);
+        const int cb = 2 * sb;
+        const size_t row_bytes = (size_t) (n_in / 256) * sb;
+        const int rA = min(row0 + g, m.n_out - 1), rB = min(row0 + g + 8, m.n_out - 1);
+        const uint8_t* slot = ring + (size_t) (u & (S - 1)) * slot_bytes;
+        const uint8_t* const p[2] = {
+            slot + g * rs + ((uintptr_t) (m.w + (size_t) rA * row_bytes + (size_t) c * cb) & 15) + sbi * sb,
+            slot + (g + 8) * rs + ((uintptr_t) (m.w + (size_t) rB * row_bytes + (size_t) c * cb) & 15) + sbi * sb};
+
+        if (cols_rem > 0) {
+            const bool use_a1 = (c & 1) != 0;
+            float cur[G_W][4];
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) cur[cg][q] = use_a1 ? a1[cg][q] : a0[cg][q];
+            const int k_base = 16 * c + 4 * hb;
+            if constexpr (LQ) {
+                switch (m.type) {
+                    case 12: half_sb_terms_multi<12, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 13: half_sb_terms_multi<13, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 14: half_sb_terms_multi<14, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 21: half_sb_terms_multi<21, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 11: half_sb_terms_multi<11, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 42: half_sb_terms_multi<42, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 8:  half_sb_terms_multi<8,  G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    default: half_sb_terms_multi<23, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                }
+            } else {
+                switch (m.type) {
+                    case 12: half_sb_terms_multi<12, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 13: half_sb_terms_multi<13, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 14: half_sb_terms_multi<14, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 21: half_sb_terms_multi<21, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    default: half_sb_terms_multi<23, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                }
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (use_a1) a1[cg][q] = cur[cg][q];
+                    else a0[cg][q] = cur[cg][q];
+                }
+        }
+
+        if (++c == nchunk) {
+            float* rw = red + wp * WS;
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                rw[g * BM_HALF + 8 * cg + 2 * t] = a0[cg][0] + a1[cg][0];
+                rw[g * BM_HALF + 8 * cg + 2 * t + 1] = a0[cg][1] + a1[cg][1];
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t] = a0[cg][2] + a1[cg][2];
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t + 1] = a0[cg][3] + a1[cg][3];
+                a0[cg][0] = a0[cg][1] = a0[cg][2] = a0[cg][3] = 0.0f;
+                a1[cg][0] = a1[cg][1] = a1[cg][2] = a1[cg][3] = 0.0f;
+            }
+            if (u == nunits - 1) pdl_launch_dependents();
+            __syncthreads();
+#pragma unroll
+            for (int e = 0; e < G_W; ++e) {
+                const int idx = tid + e * 256;
+                const int row = idx & 15;
+                const int col_in_cta = idx >> 4;
+                const int col = m_cta_base + col_in_cta;
+                if (col < ncols && row0 + row < m.n_out) {
+                    const int mg_out = col_in_cta >= BM_HALF ? 1 : 0;
+                    const int col_local = col_in_cta - mg_out * BM_HALF;
+                    const float* rr = red + (mg_out * 4) * WS + row * BM_HALF + col_local;
+                    m.y[(size_t) col * m.n_out + row0 + row] = (rr[0] + rr[WS]) + (rr[2 * WS] + rr[3 * WS]);
+                }
+            }
+            c = 0;
+            if (++iter < mine) {
+                const int work_idx = blk + iter * nblk;
+                tile = work_idx / nm_tiles;
+                m_cta_base = (work_idx - tile * nm_tiles) * BM;
+                cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+                x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+#endif
+
+template<int TYPE, int G_W>
+__global__ void __launch_bounds__(256, 2) dense_tc_mtile_kernel(const uint8_t* __restrict__ w,
+                                                                const uint8_t* __restrict__ x, float* __restrict__ y,
+                                                                int n_in, int n_out, int ncols, int nm_tiles,
+                                                                int is_one) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    dense_tc_mtile_block<TYPE, G_W>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, nm_tiles,
+                                    is_one != 0);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+template<int G_W, bool LQ>
+__global__ void __launch_bounds__(256, 2) dense_tc_pair_mtile_kernel(const __grid_constant__ PairMat m0,
+                                                                     const __grid_constant__ PairMat m1,
+                                                                     const uint8_t* __restrict__ x, int n_in,
+                                                                     int ncols, int nm_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    dense_tc_pair_mtile_block<G_W, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols, nm_tiles);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+static int dense_tc_mtile_mode() {
+    return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", 0.0);
+}
+
+template<int TYPE, int G_W>
+void launch_mtile_gw(const void* w, const void* x, float* y, int n_in, int n_out, int ncols,
+                     const dense_tc_mtile::LaunchPlan& plan, bool is_one, cudaStream_t s) {
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_mtile");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_tc_mtile_kernel<TYPE, G_W>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, dense_tc_mtile::kSmemLimit),
+                     "dense_tc_mtile");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_mtile_kernel<TYPE, G_W>, dense_tc_mtile::kThreads,
+                                                  (size_t) plan.smem);
+    const int grid = dense_tc_mtile::choose_grid(plan.total_work, sm_count(), occ);
+    launch_pdl(dense_tc_mtile_kernel<TYPE, G_W>, dim3((unsigned) grid), dim3(dense_tc_mtile::kThreads),
+               (size_t) plan.smem, s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, plan.nm_tiles,
+               is_one ? 1 : 0);
+}
+
+template<int G_W, bool LQ>
+void launch_pair_mtile_gw(PairMat m0, PairMat m1, const void* x, int n_in, int ncols,
+                          const dense_tc_mtile::LaunchPlan& plan, cudaStream_t s) {
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_pair_mtile");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_tc_pair_mtile_kernel<G_W, LQ>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, dense_tc_mtile::kSmemLimit),
+                     "dense_tc_pair_mtile");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_pair_mtile_kernel<G_W, LQ>, dense_tc_mtile::kThreads,
+                                                  (size_t) plan.smem);
+    const int grid = dense_tc_mtile::choose_grid(plan.total_work, sm_count(), occ);
+    launch_pdl(dense_tc_pair_mtile_kernel<G_W, LQ>, dim3((unsigned) grid), dim3(dense_tc_mtile::kThreads),
+               (size_t) plan.smem, s, m0, m1, (const uint8_t*) x, n_in, ncols, plan.nm_tiles);
+}
+
 template<int TYPE, int S, int MT, int KS>
 void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const size_t smem = smem_bytes<TYPE, S, MT, KS>();
@@ -1104,6 +1887,48 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     }
 }
 
+template<int TYPE>
+bool try_launch_mtile(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int mode,
+                      cudaStream_t s) {
+    const bool is_one = one_ok<TYPE>(w, n_in, n_out);
+    const bool is_tile = !is_one && TYPE != 21 && ((uintptr_t) w & 15) == 0 &&
+                         2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024;
+    if (!is_one && !is_tile) return false;
+    const int ntiles = (n_out + 15) / 16;
+    const int max_gw = (TYPE == 8) ? 2 : 4;
+    const auto plan = dense_tc_mtile::choose_plan(Fmt<TYPE>::SB, TYPE == 21, ntiles, ncols, sm_count(), mode, max_gw);
+    if (plan.g_w == 0) return false;
+    if (plan.g_w == 4) {
+        if constexpr (TYPE != 8) launch_mtile_gw<TYPE, 4>(w, x, y, n_in, n_out, ncols, plan, is_one, s);
+    } else if (plan.g_w == 2) {
+        launch_mtile_gw<TYPE, 2>(w, x, y, n_in, n_out, ncols, plan, is_one, s);
+    } else {
+        launch_mtile_gw<TYPE, 1>(w, x, y, n_in, n_out, ncols, plan, is_one, s);
+    }
+    return true;
+}
+
+bool try_launch_pair_mtile(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                           const void* x_q8_1, int n_in, int ncols, int mode, cudaStream_t s) {
+    const bool lq = t0 == 11 || t0 == 42 || t0 == 8 || t1 == 11 || t1 == 42 || t1 == 8;
+    const int sb0 = sb_bytes_lq(t0), sb1 = sb_bytes_lq(t1);
+    const int max_sb = sb0 > sb1 ? sb0 : sb1;
+    const int ntiles = (n_out0 + 15) / 16 + (n_out1 + 15) / 16;
+    const int max_gw = lq ? 2 : 4;
+    const auto plan = dense_tc_mtile::choose_plan(max_sb, t0 == 21 || t1 == 21, ntiles, ncols, sm_count(), mode, max_gw);
+    if (plan.g_w == 0) return false;
+    const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
+    if (lq) {
+        if (plan.g_w == 2) launch_pair_mtile_gw<2, true>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+        else launch_pair_mtile_gw<1, true>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+    } else {
+        if (plan.g_w == 4) launch_pair_mtile_gw<4, false>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+        else if (plan.g_w == 2) launch_pair_mtile_gw<2, false>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+        else launch_pair_mtile_gw<1, false>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+    }
+    return true;
+}
+
 #endif
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -1149,6 +1974,35 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const int mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    if (mtile_mode != 0) {
+        if (!dense_tc_supported(type, n_in, n_out, w) || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
+            ((uintptr_t) x & 3) != 0) {
+            basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out,
+                               ncols);
+            std::exit(1);
+        }
+        const auto s = (cudaStream_t) stream;
+        bool launched = false;
+        switch (type) {
+            case 12: launched = try_launch_mtile<12>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 13: launched = try_launch_mtile<13>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 14: launched = try_launch_mtile<14>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 21: launched = try_launch_mtile<21>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 11: launched = try_launch_mtile<11>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 42: launched = try_launch_mtile<42>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 8:  launched = try_launch_mtile<8>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            default: launched = try_launch_mtile<23>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+        }
+        if (launched) {
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "dense_tc: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
@@ -1211,6 +2065,23 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+    const int mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    if (mtile_mode != 0) {
+        if (!dense_tc_pair_supported(t0, t1, n_in) || n_out0 < 1 || n_out1 < 1 || ((uintptr_t) w0 & 15) != 0 ||
+            ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
+            basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
+            std::exit(1);
+        }
+        if (try_launch_pair_mtile(t0, w0, y0, n_out0, t1, w1, y1, n_out1, x_q8_1, n_in, ncols, mtile_mode,
+                                  (cudaStream_t) stream)) {
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
     const size_t xrow = (size_t) (n_in / 32) * 36;
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,

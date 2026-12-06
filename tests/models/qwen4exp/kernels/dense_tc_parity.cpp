@@ -10,6 +10,7 @@
 // --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
 // (launched as programmatic dependents under PDL=1).
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -277,6 +278,108 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     return ok;
 }
 
+// Bitwise parity of --exp dense_tc_mtile_2cta in {1, 16, 32, 64} vs baseline (0) at ncols in {16, 24, 32, 48, 64}.
+bool mtile_parity(const Case& c, cudaStream_t s) {
+    constexpr int kMaxM = 64;
+    std::mt19937 rng(9101u + (unsigned) c.type * 37u + (unsigned) c.n_out);
+    const std::vector<uint8_t> w = make_weights(c, rng);
+    std::vector<float> x((std::size_t) kMaxM * c.n_in);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto& v : x) v = nd(rng);
+    const std::size_t qcol = basalt::kernels::native_q8_1_bytes(c.n_in, 1);
+    const std::size_t ybytes = (std::size_t) kMaxM * c.n_out * 4;
+    void *dw = nullptr, *xq = nullptr;
+    float *dx = nullptr, *yref = nullptr, *ycand = nullptr;
+    if (!ck(cudaMalloc(&dw, w.size()), "malloc") || !ck(cudaMalloc(&xq, qcol * kMaxM), "malloc") ||
+        !ck(cudaMalloc(&dx, x.size() * 4), "malloc") || !ck(cudaMalloc(&yref, ybytes), "malloc") ||
+        !ck(cudaMalloc(&ycand, ybytes), "malloc"))
+        return false;
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    if (c.type == 21 && !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw)) {
+        cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(ycand);
+        return true;
+    }
+    cudaDeviceSynchronize();
+    basalt::kernels::native_quantize_q8_1(dx, xq, c.n_in, kMaxM, s);
+    basalt::core::diagnostics().exp["dense_tc_mtile_2cta"] = 0.0;
+    basalt::kernels::dense_tc(c.type, dw, xq, yref, c.n_in, c.n_out, kMaxM, s);
+    if (!ck(cudaStreamSynchronize(s), "mtile ref")) return false;
+    std::vector<float> href((std::size_t) kMaxM * c.n_out), hcand((std::size_t) kMaxM * c.n_out);
+    cudaMemcpy(href.data(), yref, ybytes, cudaMemcpyDeviceToHost);
+
+    long long bits = 0;
+    for (int mode : {1, 16, 32, 64}) {
+        basalt::core::diagnostics().exp["dense_tc_mtile_2cta"] = (double) mode;
+        for (int M : {16, 24, 32, 48, 64}) {
+            cudaMemsetAsync(ycand, 0xff, (std::size_t) M * c.n_out * 4, s);
+            basalt::kernels::dense_tc(c.type, dw, xq, ycand, c.n_in, c.n_out, M, s);
+            if (!ck(cudaStreamSynchronize(s), "mtile cand")) return false;
+            cudaMemcpy(hcand.data(), ycand, (std::size_t) M * c.n_out * 4, cudaMemcpyDeviceToHost);
+            for (std::size_t i = 0; i < (std::size_t) M * c.n_out; ++i)
+                if (std::memcmp(&hcand[i], &href[i], 4) != 0) ++bits;
+        }
+    }
+    basalt::core::diagnostics().exp.erase("dense_tc_mtile_2cta");
+    const bool ok = bits == 0;
+    std::printf("mtile %-12s %5d x %5d  M=16..64 bitwise vs ref: %s (%lld diff)  %s\n", c.name, c.n_in, c.n_out,
+                ok ? "yes" : "NO", bits, ok ? "PASS" : "FAIL");
+    cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(ycand);
+    return ok;
+}
+
+bool mtile_pair_parity(const Case& a, const Case& b, cudaStream_t s) {
+    constexpr int kMaxM = 64;
+    std::mt19937 rng(9401u + (unsigned) a.type * 13u + (unsigned) b.type);
+    const std::vector<uint8_t> wa = make_weights(a, rng), wb = make_weights(b, rng);
+    std::vector<float> x((std::size_t) kMaxM * a.n_in);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto& v : x) v = nd(rng);
+    const std::size_t qcol = basalt::kernels::native_q8_1_bytes(a.n_in, 1);
+    const std::size_t yba = (std::size_t) kMaxM * a.n_out * 4, ybb = (std::size_t) kMaxM * b.n_out * 4;
+    void *dwa = nullptr, *dwb = nullptr, *xq = nullptr;
+    float *dx = nullptr, *ra = nullptr, *rb = nullptr, *ya = nullptr, *yb = nullptr;
+    cudaMalloc(&dwa, wa.size()); cudaMalloc(&dwb, wb.size()); cudaMalloc(&xq, qcol * kMaxM);
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&ra, yba); cudaMalloc(&rb, ybb);
+    cudaMalloc(&ya, yba); cudaMalloc(&yb, ybb);
+    cudaMemcpy(dwa, wa.data(), wa.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwb, wb.data(), wb.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+    basalt::kernels::native_quantize_q8_1(dx, xq, a.n_in, kMaxM, s);
+    basalt::core::diagnostics().exp["dense_tc_mtile_2cta"] = 0.0;
+    basalt::kernels::dense_tc_pair(a.type, dwa, ra, a.n_out, b.type, dwb, rb, b.n_out, xq, a.n_in, kMaxM, s);
+    if (!ck(cudaStreamSynchronize(s), "mtile pair ref")) return false;
+    std::vector<float> hra((std::size_t) kMaxM * a.n_out), hrb((std::size_t) kMaxM * b.n_out);
+    std::vector<float> hca((std::size_t) kMaxM * a.n_out), hcb((std::size_t) kMaxM * b.n_out);
+    cudaMemcpy(hra.data(), ra, yba, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hrb.data(), rb, ybb, cudaMemcpyDeviceToHost);
+
+    long long bits = 0;
+    for (int mode : {1, 16, 32, 64}) {
+        basalt::core::diagnostics().exp["dense_tc_mtile_2cta"] = (double) mode;
+        for (int M : {16, 24, 32, 48, 64}) {
+            cudaMemsetAsync(ya, 0xff, (std::size_t) M * a.n_out * 4, s);
+            cudaMemsetAsync(yb, 0xff, (std::size_t) M * b.n_out * 4, s);
+            basalt::kernels::dense_tc_pair(a.type, dwa, ya, a.n_out, b.type, dwb, yb, b.n_out, xq, a.n_in, M, s);
+            if (!ck(cudaStreamSynchronize(s), "mtile pair cand")) return false;
+            cudaMemcpy(hca.data(), ya, (std::size_t) M * a.n_out * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hcb.data(), yb, (std::size_t) M * b.n_out * 4, cudaMemcpyDeviceToHost);
+            for (std::size_t i = 0; i < (std::size_t) M * a.n_out; ++i)
+                if (std::memcmp(&hca[i], &hra[i], 4) != 0) ++bits;
+            for (std::size_t i = 0; i < (std::size_t) M * b.n_out; ++i)
+                if (std::memcmp(&hcb[i], &hrb[i], 4) != 0) ++bits;
+        }
+    }
+    basalt::core::diagnostics().exp.erase("dense_tc_mtile_2cta");
+    const bool ok = bits == 0;
+    std::printf("mtile pair %-10s + %-10s  M=16..64 bitwise vs ref: %s (%lld diff)  %s\n", a.name, b.name,
+                ok ? "yes" : "NO", bits, ok ? "PASS" : "FAIL");
+    cudaFree(dwa); cudaFree(dwb); cudaFree(xq); cudaFree(dx); cudaFree(ra); cudaFree(rb); cudaFree(ya); cudaFree(yb);
+    return ok;
+}
+
 // µs per call: NL calls on NL distinct weight copies (> L2), captured once as a graph, best of `reps` replays
 template<typename F>
 double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
@@ -427,19 +530,20 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-    bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;
+    bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false, mtile_on = false;
     const char* pick = nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench-only") only_bench = run_bench = true;
         else if (a == "--bench") run_bench = true;
         else if (a == "--pair-only") pair_only = true;          // only the dense_tc_pair checks
+        else if (a == "--mtile") mtile_on = true;               // also check --exp dense_tc_mtile_2cta at M=16..64
         else if (a == "--bench-pair") bench_pair_on = true;
         else if (a == "--bench-warm") warm = true;
         else if (a == "--bench-cases" && i + 1 < argc) pick = argv[++i];
         else {
             std::printf("usage: dense_tc_parity [--bench | --bench-only] [--bench-cases NAMES] [--bench-warm] "
-                        "[--bench-pair] [--pair-only]\n");
+                        "[--bench-pair] [--pair-only] [--mtile]\n");
             return 2;
         }
     }
@@ -451,6 +555,11 @@ int main(int argc, char** argv) {
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
                                 {20, 17}, {25, 26}, {25, 4}, {0, 26}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        if (mtile_on) {
+            for (const Case& c : CASES)
+                if (c.type != 21 || c.n_in % 2048 == 0) ok = mtile_parity(c, s) && ok;
+            for (const auto& pr : pairs) ok = mtile_pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        }
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);
