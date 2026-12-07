@@ -180,6 +180,71 @@ int check_ka3b_2048(int rows, cudaStream_t s, void* scratch, std::mt19937_64& rn
                     K, kCols, ok ? "ok" : "FAIL", top_bad, below, above_kth);
         if (!ok) fail = 1;
     }
+    // Wide M-batched q80p_mmvq (ncols > 8): parity vs native_mmvq and double-precision CPU ref, plus
+    // exact bitwise batch-invariance across ncols = 16, 17, 64.
+    {
+        constexpr int kWideMax = 64;
+        std::vector<float> xw((size_t) kWideMax * kN);
+        for (float& v : xw) v = nd(rng);
+        void* xqw = nullptr;
+        float *xfw = nullptr, *yw_ref = nullptr, *yw_16 = nullptr, *yw_17 = nullptr, *yw_64 = nullptr;
+        const size_t xwb = k::native_q8_1_bytes(kN, kWideMax);
+        ck(cudaMalloc(&xqw, xwb), "2048 xqw");
+        ck(cudaMalloc((void**) &xfw, xw.size() * 4), "2048 xfw");
+        ck(cudaMalloc((void**) &yw_ref, (size_t) kWideMax * n_rows * 4), "2048 yw_ref");
+        ck(cudaMalloc((void**) &yw_16, (size_t) 16 * n_rows * 4), "2048 yw_16");
+        ck(cudaMalloc((void**) &yw_17, (size_t) 17 * n_rows * 4), "2048 yw_17");
+        ck(cudaMalloc((void**) &yw_64, (size_t) kWideMax * n_rows * 4), "2048 yw_64");
+        ck(cudaMemcpy(xfw, xw.data(), xw.size() * 4, cudaMemcpyHostToDevice), "2048 xfw up");
+        k::native_quantize_q8_1(xfw, xqw, kN, kWideMax, s);
+        std::vector<uint8_t> hxqw(xwb);
+        ck(cudaMemcpyAsync(hxqw.data(), xqw, xwb, cudaMemcpyDeviceToHost, s), "2048 xqw down");
+        k::native_mmvq(8, w8, xqw, yw_ref, kN, n_rows, kWideMax, s);
+        k::q80p_mmvq(wp, xqw, yw_16, kN, n_rows, 16, s);
+        k::q80p_mmvq(wp, xqw, yw_17, kN, n_rows, 17, s);
+        k::q80p_mmvq(wp, xqw, yw_64, kN, n_rows, kWideMax, s);
+        std::vector<float> href((size_t) kWideMax * n_rows), h16((size_t) 16 * n_rows),
+            h17((size_t) 17 * n_rows), h64((size_t) kWideMax * n_rows);
+        ck(cudaMemcpyAsync(href.data(), yw_ref, href.size() * 4, cudaMemcpyDeviceToHost, s), "2048 href");
+        ck(cudaMemcpyAsync(h16.data(), yw_16, h16.size() * 4, cudaMemcpyDeviceToHost, s), "2048 h16");
+        ck(cudaMemcpyAsync(h17.data(), yw_17, h17.size() * 4, cudaMemcpyDeviceToHost, s), "2048 h17");
+        ck(cudaMemcpyAsync(h64.data(), yw_64, h64.size() * 4, cudaMemcpyDeviceToHost, s), "2048 h64");
+        ck(cudaStreamSynchronize(s), "2048 wide sync");
+        double max_abs_gpu = 0.0, max_rel_gpu = 0.0, max_abs_cpu = 0.0, max_rel_cpu = 0.0;
+        long inv16_bad = 0, inv17_bad = 0;
+        for (int c = 0; c < kWideMax; ++c) {
+            for (int r = 0; r < n_rows; ++r) {
+                const float g = h64[(size_t) c * n_rows + r], e = href[(size_t) c * n_rows + r];
+                const double ad = std::fabs((double) g - (double) e);
+                max_abs_gpu = std::max(max_abs_gpu, ad);
+                max_rel_gpu = std::max(max_rel_gpu, ad / std::max(1e-6, std::fabs((double) e)));
+                if (c < 16 && !same_bits(g, h16[(size_t) c * n_rows + r])) ++inv16_bad;
+                if (c < 17 && !same_bits(g, h17[(size_t) c * n_rows + r])) ++inv17_bad;
+            }
+            for (int r = 0; r < n_rows; r += std::max(1, n_rows / 64)) {
+                double ref_d = 0.0;
+                const uint8_t* rowp = &hw[(size_t) r * rb];
+                const uint8_t* xp = &hxqw[(size_t) c * kB * 36];
+                for (int b = 0; b < kB; ++b) {
+                    __half dw, dx;
+                    std::memcpy(&dw, rowp + (size_t) b * kBlk, 2);
+                    std::memcpy(&dx, xp + (size_t) b * 36, 2);
+                    long long si = 0;
+                    for (int l = 0; l < 32; ++l)
+                        si += (long long) (int8_t) rowp[(size_t) b * kBlk + 2 + l] * (int8_t) xp[(size_t) b * 36 + 4 + l];
+                    ref_d += (double) __half2float(dw) * (double) __half2float(dx) * (double) si;
+                }
+                const double ad = std::fabs((double) h64[(size_t) c * n_rows + r] - ref_d);
+                max_abs_cpu = std::max(max_abs_cpu, ad);
+                max_rel_cpu = std::max(max_rel_cpu, ad / std::max(1e-6, std::fabs(ref_d)));
+            }
+        }
+        const bool wok = max_abs_gpu < 1e-3 && max_abs_cpu < 1e-3 && inv16_bad == 0 && inv17_bad == 0;
+        std::printf("2048 4+4 wide q80p_mmvq ncols 16/17/64: %s (vs_gpu abs %.2e rel %.2e | vs_cpu abs %.2e rel %.2e | inv16 %ld inv17 %ld)\n",
+                    wok ? "ok" : "FAIL", max_abs_gpu, max_rel_gpu, max_abs_cpu, max_rel_cpu, inv16_bad, inv17_bad);
+        if (!wok) fail = 1;
+        cudaFree(xqw); cudaFree(xfw); cudaFree(yw_ref); cudaFree(yw_16); cudaFree(yw_17); cudaFree(yw_64);
+    }
     cudaFree(w8); cudaFree(wp); cudaFree(rt); cudaFree(xq); cudaFree(xf); cudaFree(y0); cudaFree(y1);
     cudaFree(kd); cudaFree(seed_d);
     return fail;
