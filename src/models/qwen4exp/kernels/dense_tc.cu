@@ -14,6 +14,10 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
+#ifndef FZ_DEV_ONLY
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc_mtile_plan.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1020,6 +1024,1412 @@ static void opt_in_check(cudaError_t e, const char* who) {
 // The live configuration: DEC_DTC2 2 | 4 | 8 | 16 and DEC_PAIR 2 | 4 | 16 (see src/core/verify/).
 constexpr int g_pair = 22;
 
+// --------------------------------------------------------------------------------------------------------------------
+// Batched M-tiling (BM = 16, 32, 64) with 4-stage 512-value chunk pipeline and <= 49,152 B SMEM (2 CTAs/SM on sm_120),
+// gated by --exp dense_tc_mtile_2cta=1 (default 0; ncols <= 8 stays on the baseline path).
+// --------------------------------------------------------------------------------------------------------------------
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void load_x_col_group(const uint8_t* __restrict__ x_base, int cols_rem, int cg, int k,
+                                                 int nb32, int g, int t, uint32_t& b0, uint32_t& b1, float (&d8)[2]) {
+    const int cols = cols_rem - 8 * cg;
+    const uint8_t* xcg = x_base + (size_t) (8 * cg) * (size_t) nb32 * kQ81;
+    b0 = 0;
+    b1 = 0;
+    if (g < cols) {
+        const uint8_t* xb = xcg + ((size_t) g * nb32 + k) * kQ81;
+        b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+        b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+    }
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int col = 2 * t + e;
+        d8[e] = col < cols
+                    ? __low2float(__ldg(reinterpret_cast<const half2*>(xcg + ((size_t) col * nb32 + k) * kQ81)))
+                    : 0.0f;
+    }
+}
+
+// Dequantizes one half-super-block (4 blocks of 32 values, 16 rows) ONCE from SMEM and multiplies against G_W groups
+// of 8 activation columns, preserving each column's exact FP32 accumulation order.
+template<int TYPE, int G_W>
+__device__ __forceinline__ void half_sb_terms_multi(float (&acc)[G_W][4], const uint8_t* const (&p)[2], int n, int g,
+                                                    int t, const uint8_t* __restrict__ x_base, int cols_rem, int k_base,
+                                                    int nb32, const uint32_t* grid = nullptr) {
+    if constexpr (TYPE == 12 || TYPE == 13) {
+        uint32_t hw[2][2], sw[2][3];
+        float2 dm[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if constexpr (TYPE == 13) {
+                hw[h][0] = ld32(p[h] + 16 + 4 * t);
+                hw[h][1] = ld32(p[h] + 32 + 4 * t);
+            }
+            sw[h][0] = ld32(p[h] + 4);
+            sw[h][1] = ld32(p[h] + 8);
+            sw[h][2] = (n != 0) ? ld32(p[h] + 12) : 0u;
+            dm[h] = __half22float2(*reinterpret_cast<const half2*>(p[h]));
+        }
+#pragma unroll
+        for (int pp = 0; pp < 2; ++pp) {
+            uint32_t qw0[2], qw1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* qs = p[h] + (TYPE == 12 ? 16 : 48) + 64 * n + 32 * pp;
+                qw0[h] = ld32(qs + 4 * t);
+                qw1[h] = ld32(qs + 16 + 4 * t);
+            }
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int i = 2 * pp + sub, j = 4 * n + i, sh = 4 * sub;
+                uint32_t lo[2], hi[2];
+                float f1[2], f2[2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    lo[h] = (qw0[h] >> sh) & 0x0f0f0f0fu;
+                    hi[h] = (qw1[h] >> sh) & 0x0f0f0f0fu;
+                    if constexpr (TYPE == 13) {
+                        lo[h] |= ((hw[h][0] >> j) & 0x01010101u) << 4;
+                        hi[h] |= ((hw[h][1] >> j) & 0x01010101u) << 4;
+                    }
+                    int sc, m;
+                    if (n == 0) {
+                        sc = byte_of(sw[h][0], i) & 63;
+                        m = byte_of(sw[h][1], i) & 63;
+                    } else {
+                        sc = (byte_of(sw[h][2], i) & 0xF) | ((byte_of(sw[h][0], i) >> 6) << 4);
+                        m = (byte_of(sw[h][2], i) >> 4) | ((byte_of(sw[h][1], i) >> 6) << 4);
+                    }
+                    f1[h] = dm[h].x * (float) sc;
+                    f2[h] = dm[h].y * (float) m;
+                }
+#pragma unroll
+                for (int cg = 0; cg < G_W; ++cg) {
+                    if (8 * cg >= cols_rem) break;
+                    uint32_t b0, b1;
+                    float d8[2];
+                    load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                    int d[4];
+                    mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+                    int is = __dp4a(0x01010101, (int) b0, __dp4a(0x01010101, (int) b1, 0));
+                    is += __shfl_xor_sync(0xffffffffu, is, 1);
+                    is += __shfl_xor_sync(0xffffffffu, is, 2);
+                    const int isum[2] = {__shfl_sync(0xffffffffu, is, 8 * t), __shfl_sync(0xffffffffu, is, 8 * t + 4)};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        acc[cg][q] += d8[q & 1] * (f1[q >> 1] * (float) d[q] - f2[q >> 1] * (float) isum[q & 1]);
+                }
+            }
+        }
+    } else if constexpr (TYPE == 14) {
+        uint32_t lw[2][4], hw[2][2], sw[2][2];
+        float dd[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* ql = p[h] + 64 * n;
+            const uint8_t* qh = p[h] + 128 + 32 * n;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) lw[h][i] = ld32_b2(ql + 16 * i + 4 * t);
+            hw[h][0] = ld32_b2(qh + 4 * t);
+            hw[h][1] = ld32_b2(qh + 16 + 4 * t);
+            sw[h][0] = ld32_b2(p[h] + 192 + 8 * n);
+            sw[h][1] = ld32_b2(p[h] + 196 + 8 * n);
+            dd[h] = __half2float(*reinterpret_cast<const __half*>(p[h] + 208));
+        }
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int sh = 4 * (i >> 1), sq = 2 * i, li = 2 * (i & 1);
+            uint32_t lo[2], hi[2];
+            int sc0[2], sc1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                lo[h] = __vsub4(((lw[h][li] >> sh) & 0x0f0f0f0fu) | (((hw[h][0] >> sq) & 0x03030303u) << 4),
+                                0x20202020u);
+                hi[h] = __vsub4(((lw[h][li + 1] >> sh) & 0x0f0f0f0fu) | (((hw[h][1] >> sq) & 0x03030303u) << 4),
+                                0x20202020u);
+                sc0[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1));
+                sc1[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1) + 1);
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int e0[4], e1[4];
+                mma_k16(e0, lo[0], lo[1], b0);
+                mma_k16(e1, hi[0], hi[1], b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    part[cg][q] += d8[q & 1] * (float) (sc0[q >> 1] * e0[q] + sc1[q >> 1] * e1[q]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dd[q >> 1] * part[cg][q];
+        }
+    } else if constexpr (TYPE == 11) {
+        uint32_t qw[2][2], hw[2][2], sc[2][2];
+        float dd[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            qw[h][0] = ld32_b2(p[h] + 32 + 32 * n + 4 * t);
+            qw[h][1] = ld32_b2(p[h] + 48 + 32 * n + 4 * t);
+            hw[h][0] = ld32_b2(p[h] + 4 * t);
+            hw[h][1] = ld32_b2(p[h] + 16 + 4 * t);
+            const uint32_t a0 = ld32_b2(p[h] + 96), a1 = ld32_b2(p[h] + 100), a2 = ld32_b2(p[h] + 104);
+            sc[h][0] = ((n ? a0 >> 4 : a0) & 0x0f0f0f0fu) | (((a2 >> (4 * n)) & 0x03030303u) << 4);
+            sc[h][1] = ((n ? a1 >> 4 : a1) & 0x0f0f0f0fu) | (((a2 >> (4 * n + 2)) & 0x03030303u) << 4);
+            dd[h] = __half2float(*reinterpret_cast<const __half*>(p[h] + 108));
+        }
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            int sc0[2], sc1[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                lo[h] = __vsub4(((qw[h][0] >> (2 * i)) & 0x03030303u) | (((hw[h][0] >> j) & 0x01010101u) << 2),
+                                0x04040404u);
+                hi[h] = __vsub4(((qw[h][1] >> (2 * i)) & 0x03030303u) | (((hw[h][1] >> j) & 0x01010101u) << 2),
+                                0x04040404u);
+                sc0[h] = byte_of(sc[h][i >> 1], 2 * (i & 1)) - 32;
+                sc1[h] = byte_of(sc[h][i >> 1], 2 * (i & 1) + 1) - 32;
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int e0[4], e1[4];
+                mma_k16(e0, lo[0], lo[1], b0);
+                mma_k16(e1, hi[0], hi[1], b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    part[cg][q] += d8[q & 1] * (float) (sc0[q >> 1] * e0[q] + sc1[q >> 1] * e1[q]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dd[q >> 1] * part[cg][q];
+        }
+    } else if constexpr (TYPE == 8) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            float dw[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h] + 34 * j;
+                dw[h] = __half2float(*reinterpret_cast<const __half*>(bp));
+                lo[h] = (i & 1) ? ld32(bp + 2 + 4 * t) : ld32_b2(bp + 2 + 4 * t);
+                hi[h] = (i & 1) ? ld32(bp + 18 + 4 * t) : ld32_b2(bp + 18 + 4 * t);
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int d[4];
+                mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[cg][q] += d8[q & 1] * (dw[q >> 1] * (float) d[q]);
+            }
+        }
+    } else if constexpr (TYPE == 42) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            float dw[2];
+            uint32_t qb[2][2][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h] + 18 * (2 * n + b);
+                dw[h] = __half2float(*reinterpret_cast<const __half*>(bp));
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    qb[h][k][0] = bp[2 + 8 * k + t];
+                    qb[h][k][1] = bp[6 + 8 * k + t];
+                }
+            }
+            float part[G_W][4];
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int i = 2 * b + k;
+                uint32_t v[2][2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const uint32_t q = qb[h][k][e];
+                        v[h][e] = __vsub4((q | q << 6 | q << 12 | q << 18) & 0x03030303u, 0x01010101u);
+                    }
+#pragma unroll
+                for (int cg = 0; cg < G_W; ++cg) {
+                    if (8 * cg >= cols_rem) break;
+                    uint32_t b0, b1;
+                    float d8[2];
+                    load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                    int d[4];
+                    mma_k32(d, v[0][0], v[1][0], v[0][1], v[1][1], b0, b1);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) part[cg][q] += d8[q & 1] * (float) d[q];
+                }
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[cg][q] += dw[q >> 1] * part[cg][q];
+            }
+        }
+    } else if constexpr (TYPE == 21) {
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+        float dw[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) dw[h] = __half2float(*reinterpret_cast<const __half*>(p[h]));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int ib = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            int ls[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t* bp = p[h];
+                const uint32_t qh = bp[66 + ib];
+                const uint32_t sg = ld32_b2(bp + 74 + 4 * ib);
+                lo[h] = iq3s_signed(grid[bp[2 + 8 * ib + t] | (((qh >> t) & 1u) << 8)], (sg >> (4 * t)) & 15u);
+                hi[h] = iq3s_signed(grid[bp[6 + 8 * ib + t] | (((qh >> (4 + t)) & 1u) << 8)], (sg >> (16 + 4 * t)) & 15u);
+                ls[h] = 1 + 2 * ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 0x0F);
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int d[4];
+                mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[cg][q] += d8[q & 1] * (float) (d[q] * ls[q >> 1]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dw[q >> 1] * part[cg][q];
+        }
+    } else {
+        const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
+        const uint32_t q_t0 = tbl[0], q_t1 = tbl[1], q_t2 = tbl[2], q_t3 = tbl[3];
+        int sl[2], shh[2];
+        float dw[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            sl[h] = *reinterpret_cast<const uint16_t*>(p[h] + 4 + 2 * n);
+            shh[h] = *reinterpret_cast<const uint16_t*>(p[h] + 2);
+            dw[h] = __half2float(*reinterpret_cast<const __half*>(p[h]));
+        }
+        float part[G_W][4];
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) part[cg][q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            uint32_t lo[2], hi[2];
+            int ls[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t qwi = ld32(p[h] + 8 + 16 * j + 4 * t);
+                const uint2 v = iq4_lookup(qwi, q_t0, q_t1, q_t2, q_t3);
+                lo[h] = v.x;
+                hi[h] = v.y;
+                ls[h] = (((sl[h] >> (4 * i)) & 0xf) | (((shh[h] >> (2 * j)) & 3) << 4)) - 32;
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                if (8 * cg >= cols_rem) break;
+                uint32_t b0, b1;
+                float d8[2];
+                load_x_col_group(x_base, cols_rem, cg, k_base + i, nb32, g, t, b0, b1, d8);
+                int d[4];
+                mma_k32(d, lo[0], lo[1], hi[0], hi[1], b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[cg][q] += d8[q & 1] * (float) (d[q] * ls[q >> 1]);
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < G_W; ++cg) {
+            if (8 * cg >= cols_rem) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[cg][q] += dw[q >> 1] * part[cg][q];
+        }
+    }
+}
+
+// Single-matrix batched M-tiling block: 256 threads (2 M-halves x 4 hb warps), 4-stage 512-value chunk ring,
+// <= 49,152 B dynamic SMEM (2 CTAs/SM on sm_120). Matches dense_tc_one_block<TYPE, 24> (is_one=true) or
+// dense_tc_tile_block<TYPE> (is_one=false) bit-for-bit for every column.
+template<int TYPE, int G_W>
+__device__ __forceinline__ void dense_tc_mtile_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
+                                                     const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
+                                                     int n_out, int ncols, int nm_tiles, bool is_one) {
+    constexpr int S = dense_tc_mtile::kStages;
+    constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
+    constexpr int RS = dense_tc_mtile::chunk_row_stride(SB), SLOT = 16 * RS, NU = RS / 16;
+    constexpr int BM_HALF = 8 * G_W, BM = 16 * G_W, WS = 16 * BM_HALF;
+    uint8_t* ring = smem;
+    float* red = reinterpret_cast<float*>(smem + S * SLOT);
+    uint32_t* grid = reinterpret_cast<uint32_t*>(smem + S * SLOT + dense_tc_mtile::red_bytes(G_W));
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int mg = wp >> 2, hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const size_t row_bytes = (size_t) (n_in / 256) * SB;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int ntiles = (n_out + 15) / 16;
+    const int total_work = ntiles * nm_tiles;
+    const int mine = blk < total_work ? (total_work - 1 - blk) / nblk + 1 : 0;
+    const int nunits = mine * nchunk;
+
+    if constexpr (TYPE == 21)
+        for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
+
+    int p_iter = 0, p_k = 0;
+    auto issue_next = [&](int slot_idx) {
+        const int work_idx = blk + p_iter * nblk;
+        const int tile = work_idx / nm_tiles;
+        const int c = is_one ? dense_tc_mtile::one_chunk_of(p_k, nchunk) : p_k;
+        uint8_t* dst = ring + slot_idx * SLOT;
+        for (int q = tid; q < 16 * NU; q += 256) {
+            const int r = q / NU, k16 = q - r * NU;
+            const int row = min(tile * 16 + r, n_out - 1);
+            const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
+            const uintptr_t a0 = src & ~(uintptr_t) 15;
+            if (k16 * 16 < (int) (src - a0) + CB)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k16)), "l"(a0 + 16 * k16)
+                             : "memory");
+        }
+        if (++p_k == nchunk) {
+            p_k = 0;
+            ++p_iter;
+        }
+    };
+    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+
+#pragma unroll
+    for (int q = 0; q < S - 1; ++q) {
+        if (q < nunits) issue_next(q);
+        commit();
+    }
+    pdl_wait();
+    if (nunits == 0) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    float a0[G_W][4], a1[G_W][4];
+#pragma unroll
+    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) a0[cg][q] = a1[cg][q] = 0.0f;
+
+    int iter = 0, k = 0;
+    int tile = blk / nm_tiles;
+    int m_cta_base = (blk - tile * nm_tiles) * BM;
+    int cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+    const uint8_t* x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+
+    for (int u = 0; u < nunits; ++u) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
+        __syncthreads();
+        if (u + S - 1 < nunits) issue_next((u + S - 1) & (S - 1));
+        commit();
+
+        int j_one = 0;
+        const int c = is_one ? dense_tc_mtile::one_chunk_of(k, nchunk, &j_one) : k;
+        const int row0 = tile * 16;
+        const int rA = min(row0 + g, n_out - 1), rB = min(row0 + g + 8, n_out - 1);
+        const uint8_t* slot = ring + (u & (S - 1)) * SLOT;
+        const uint8_t* const p[2] = {
+            slot + g * RS + ((uintptr_t) (w + (size_t) rA * row_bytes + (size_t) c * CB) & 15) + sbi * SB,
+            slot + (g + 8) * RS + ((uintptr_t) (w + (size_t) rB * row_bytes + (size_t) c * CB) & 15) + sbi * SB};
+
+        if (cols_rem > 0) {
+            const bool use_a1 = !is_one && ((c & 1) != 0);
+            float cur[G_W][4];
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) cur[cg][q] = use_a1 ? a1[cg][q] : a0[cg][q];
+            half_sb_terms_multi<TYPE, G_W>(cur, p, n, g, t, x_base, cols_rem, 16 * c + 4 * hb, nb32, grid);
+            if (is_one) {
+                if (c + 6 >= nchunk) {
+#pragma unroll
+                    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            a1[cg][q] = (j_one == 0) ? cur[cg][q] : (a1[cg][q] + cur[cg][q]);
+                            a0[cg][q] = 0.0f;
+                        }
+                } else {
+#pragma unroll
+                    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) a0[cg][q] = cur[cg][q];
+                }
+            } else {
+#pragma unroll
+                for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        if (use_a1) a1[cg][q] = cur[cg][q];
+                        else a0[cg][q] = cur[cg][q];
+                    }
+            }
+        }
+
+        if (++k == nchunk) {
+            float* rw = red + wp * WS;
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                const float v0 = is_one ? (nchunk < 6 ? a1[cg][0] + 0.0f : a1[cg][0]) : (a0[cg][0] + a1[cg][0]);
+                const float v1 = is_one ? (nchunk < 6 ? a1[cg][1] + 0.0f : a1[cg][1]) : (a0[cg][1] + a1[cg][1]);
+                const float v2 = is_one ? (nchunk < 6 ? a1[cg][2] + 0.0f : a1[cg][2]) : (a0[cg][2] + a1[cg][2]);
+                const float v3 = is_one ? (nchunk < 6 ? a1[cg][3] + 0.0f : a1[cg][3]) : (a0[cg][3] + a1[cg][3]);
+                rw[g * BM_HALF + 8 * cg + 2 * t] = v0;
+                rw[g * BM_HALF + 8 * cg + 2 * t + 1] = v1;
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t] = v2;
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t + 1] = v3;
+                a0[cg][0] = a0[cg][1] = a0[cg][2] = a0[cg][3] = 0.0f;
+                a1[cg][0] = a1[cg][1] = a1[cg][2] = a1[cg][3] = 0.0f;
+            }
+            if (u == nunits - 1) pdl_launch_dependents();
+            __syncthreads();
+#pragma unroll
+            for (int e = 0; e < G_W; ++e) {
+                const int idx = tid + e * 256;
+                const int row = idx & 15;
+                const int col_in_cta = idx >> 4;
+                const int col = m_cta_base + col_in_cta;
+                if (col < ncols && row0 + row < n_out) {
+                    const int mg_out = col_in_cta >= BM_HALF ? 1 : 0;
+                    const int col_local = col_in_cta - mg_out * BM_HALF;
+                    const float* rr = red + (mg_out * 4) * WS + row * BM_HALF + col_local;
+                    y[(size_t) col * n_out + row0 + row] = (rr[0] + rr[WS]) + (rr[2 * WS] + rr[3 * WS]);
+                }
+            }
+            k = 0;
+            if (++iter < mine) {
+                const int work_idx = blk + iter * nblk;
+                tile = work_idx / nm_tiles;
+                m_cta_base = (work_idx - tile * nm_tiles) * BM;
+                cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+                x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+// Pair-matrix batched M-tiling block: 256 threads (2 M-halves x 4 hb warps), 4-stage 512-value chunk ring,
+// <= 49,152 B dynamic SMEM (2 CTAs/SM on sm_120). Matches dense_tc_pair_block bit-for-bit for every column.
+template<int G_W, bool LQ>
+__device__ __forceinline__ void dense_tc_pair_mtile_block(int blk, int nblk, uint8_t* smem, const PairMat& m0,
+                                                          const PairMat& m1, const uint8_t* __restrict__ x, int n_in,
+                                                          int ncols, int nm_tiles) {
+    constexpr int S = dense_tc_mtile::kStages;
+    constexpr int BM_HALF = 8 * G_W, BM = 16 * G_W, WS = 16 * BM_HALF;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int mg = wp >> 2, hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int slot_bytes = 16 * max(dense_tc_mtile::chunk_row_stride(pair_sb<LQ>(m0.type)),
+                                    dense_tc_mtile::chunk_row_stride(pair_sb<LQ>(m1.type)));
+    uint8_t* ring = smem;
+    float* red = reinterpret_cast<float*>(smem + (size_t) S * slot_bytes);
+    uint32_t* grid = reinterpret_cast<uint32_t*>(smem + (size_t) S * slot_bytes + dense_tc_mtile::red_bytes(G_W));
+    const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
+    const int total_work = ntiles * nm_tiles;
+    const int mine = blk < total_work ? (total_work - 1 - blk) / nblk + 1 : 0;
+    const int nunits = mine * nchunk;
+
+    if (m0.type == 21 || m1.type == 21)
+        for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
+
+    int p_iter = 0, p_k = 0;
+    auto issue_next = [&](int slot_idx) {
+        const int work_idx = blk + p_iter * nblk;
+        const int tile = work_idx / nm_tiles;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int lt = second ? tile - nt0 : tile;
+        const int sb = pair_sb<LQ>(m.type);
+        const int rs = dense_tc_mtile::chunk_row_stride(sb);
+        const int cb = 2 * sb;
+        const int nu = rs >> 4;
+        const size_t row_bytes = (size_t) (n_in / 256) * sb;
+        uint8_t* dst = ring + (size_t) slot_idx * slot_bytes;
+        for (int q = tid; q < 16 * nu; q += 256) {
+            const int r = q / nu, k16 = q - r * nu;
+            const int row = min(lt * 16 + r, m.n_out - 1);
+            const uintptr_t src = (uintptr_t) (m.w + (size_t) row * row_bytes + (size_t) p_k * cb);
+            const uintptr_t a0 = src & ~(uintptr_t) 15;
+            if (k16 * 16 < (int) (src - a0) + cb)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * rs + 16 * k16)), "l"(a0 + 16 * k16)
+                             : "memory");
+        }
+        if (++p_k == nchunk) {
+            p_k = 0;
+            ++p_iter;
+        }
+    };
+    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+
+#pragma unroll
+    for (int q = 0; q < S - 1; ++q) {
+        if (q < nunits) issue_next(q);
+        commit();
+    }
+    pdl_wait();
+    if (nunits == 0) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    float a0[G_W][4], a1[G_W][4];
+#pragma unroll
+    for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) a0[cg][q] = a1[cg][q] = 0.0f;
+
+    int iter = 0, c = 0;
+    int tile = blk / nm_tiles;
+    int m_cta_base = (blk - tile * nm_tiles) * BM;
+    int cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+    const uint8_t* x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+
+    for (int u = 0; u < nunits; ++u) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
+        __syncthreads();
+        if (u + S - 1 < nunits) issue_next((u + S - 1) & (S - 1));
+        commit();
+
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int row0 = (second ? tile - nt0 : tile) * 16;
+        const int sb = pair_sb<LQ>(m.type);
+        const int rs = dense_tc_mtile::chunk_row_stride(sb);
+        const int cb = 2 * sb;
+        const size_t row_bytes = (size_t) (n_in / 256) * sb;
+        const int rA = min(row0 + g, m.n_out - 1), rB = min(row0 + g + 8, m.n_out - 1);
+        const uint8_t* slot = ring + (size_t) (u & (S - 1)) * slot_bytes;
+        const uint8_t* const p[2] = {
+            slot + g * rs + ((uintptr_t) (m.w + (size_t) rA * row_bytes + (size_t) c * cb) & 15) + sbi * sb,
+            slot + (g + 8) * rs + ((uintptr_t) (m.w + (size_t) rB * row_bytes + (size_t) c * cb) & 15) + sbi * sb};
+
+        if (cols_rem > 0) {
+            const bool use_a1 = (c & 1) != 0;
+            float cur[G_W][4];
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) cur[cg][q] = use_a1 ? a1[cg][q] : a0[cg][q];
+            const int k_base = 16 * c + 4 * hb;
+            if constexpr (LQ) {
+                switch (m.type) {
+                    case 12: half_sb_terms_multi<12, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 13: half_sb_terms_multi<13, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 14: half_sb_terms_multi<14, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 21: half_sb_terms_multi<21, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 11: half_sb_terms_multi<11, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 42: half_sb_terms_multi<42, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 8:  half_sb_terms_multi<8,  G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    default: half_sb_terms_multi<23, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                }
+            } else {
+                switch (m.type) {
+                    case 12: half_sb_terms_multi<12, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 13: half_sb_terms_multi<13, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 14: half_sb_terms_multi<14, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    case 21: half_sb_terms_multi<21, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                    default: half_sb_terms_multi<23, G_W>(cur, p, n, g, t, x_base, cols_rem, k_base, nb32, grid); break;
+                }
+            }
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (use_a1) a1[cg][q] = cur[cg][q];
+                    else a0[cg][q] = cur[cg][q];
+                }
+        }
+
+        if (++c == nchunk) {
+            float* rw = red + wp * WS;
+#pragma unroll
+            for (int cg = 0; cg < G_W; ++cg) {
+                rw[g * BM_HALF + 8 * cg + 2 * t] = a0[cg][0] + a1[cg][0];
+                rw[g * BM_HALF + 8 * cg + 2 * t + 1] = a0[cg][1] + a1[cg][1];
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t] = a0[cg][2] + a1[cg][2];
+                rw[(g + 8) * BM_HALF + 8 * cg + 2 * t + 1] = a0[cg][3] + a1[cg][3];
+                a0[cg][0] = a0[cg][1] = a0[cg][2] = a0[cg][3] = 0.0f;
+                a1[cg][0] = a1[cg][1] = a1[cg][2] = a1[cg][3] = 0.0f;
+            }
+            if (u == nunits - 1) pdl_launch_dependents();
+            __syncthreads();
+#pragma unroll
+            for (int e = 0; e < G_W; ++e) {
+                const int idx = tid + e * 256;
+                const int row = idx & 15;
+                const int col_in_cta = idx >> 4;
+                const int col = m_cta_base + col_in_cta;
+                if (col < ncols && row0 + row < m.n_out) {
+                    const int mg_out = col_in_cta >= BM_HALF ? 1 : 0;
+                    const int col_local = col_in_cta - mg_out * BM_HALF;
+                    const float* rr = red + (mg_out * 4) * WS + row * BM_HALF + col_local;
+                    m.y[(size_t) col * m.n_out + row0 + row] = (rr[0] + rr[WS]) + (rr[2 * WS] + rr[3 * WS]);
+                }
+            }
+            c = 0;
+            if (++iter < mine) {
+                const int work_idx = blk + iter * nblk;
+                tile = work_idx / nm_tiles;
+                m_cta_base = (work_idx - tile * nm_tiles) * BM;
+                cols_rem = ncols - (m_cta_base + mg * BM_HALF);
+                x_base = x + (size_t) (m_cta_base + mg * BM_HALF) * xrow;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+#endif
+
+// --------------------------------------------------------------------------------------------------------------------
+// Q6_K SMEM-staged X, N-tile=32 M-tiling kernels (gated by --exp dense_tc_mtile_smem_x=1, default 0):
+//   - Pair (qkv+z): dtc_q6k_m8_n32_eo_kernel (3 CTAs/SM, 77 regs, 0 spills, 32,768 B SMEM, 8 M-eighths, 2x X reuse).
+//   - Large single (!is_one, ntiles >= 256, e.g. q_proj): dtc_q6k_n32_2cta_kernel (2 CTAs/SM, 119 regs, 0 spills,
+//     33,280 B SMEM, 4 M-quarters x 2 n, 1-SB SMEM X, 2x X reuse).
+//   - Preserves bit-for-bit FP32 accumulation order vs RC4 baseline dense_tc_pair / dense_tc_tile.
+// Equal collaborators: Lasse (Maxrio9) and Niklas Lenz (Nipale-ai).
+// --------------------------------------------------------------------------------------------------------------------
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+
+__device__ __forceinline__ void dtc_issue_1sb_q6k(uint8_t* dst, const uint8_t* w, size_t row_bytes, int row0, int n_out,
+                                                  int sb, int tid) {
+    constexpr int RS1 = 240;
+    constexpr int NU1 = 15;
+    if (tid < 16 * NU1) {
+        const int r = tid / NU1;
+        const int k16 = tid - r * NU1;
+        const int row = min(row0 + r, n_out - 1);
+        const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) sb * 210);
+        const uintptr_t a0 = src & ~(uintptr_t) 15;
+        if (k16 * 16 < (int) (src - a0) + 210)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS1 + 16 * k16)), "l"(a0 + 16 * k16)
+                         : "memory");
+    }
+}
+
+__device__ __forceinline__ void dtc_stage_x_sb_bal(uint2* __restrict__ xq, __half* __restrict__ xd8,
+                                                   const uint8_t* __restrict__ x_cta, size_t xrow, int sb,
+                                                   int actual_cols, int wp, int lane) {
+    const int blk = lane >> 2;
+    const int t_ld = lane & 3;
+    const int pad_cols = (actual_cols + 7) & ~7;
+    const int nsteps = (pad_cols + 7) >> 3;
+    const size_t sb_off = (size_t) sb * 288;
+    for (int c_step = 0; c_step < nsteps; ++c_step) {
+        const int col = c_step * 8 + wp;
+        if (col < actual_cols) {
+            const uint8_t* bp = x_cta + (size_t) col * xrow + sb_off + blk * kQ81;
+            const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(bp + 4) + t_ld);
+            const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(bp + 20) + t_ld);
+            xq[(blk * 64 + (col ^ blk)) * 4 + t_ld] = make_uint2(w0, w1);
+            if (t_ld == 0) xd8[blk * 64 + col] = __low2half(__ldg(reinterpret_cast<const __half2*>(bp)));
+        } else if (col < pad_cols) {
+            xq[(blk * 64 + (col ^ blk)) * 4 + t_ld] = make_uint2(0u, 0u);
+            if (t_ld == 0) xd8[blk * 64 + col] = __float2half(0.0f);
+        }
+    }
+}
+
+__device__ __forceinline__ void dtc_stage_x_hsb_bal(uint2* __restrict__ xq4, __half* __restrict__ xd84,
+                                                    const uint8_t* __restrict__ x_cta, size_t xrow, int sb, int n,
+                                                    int actual_cols, int tid) {
+    const int c_in16 = tid >> 4;
+    const int sub16 = tid & 15;
+    const int blk = sub16 >> 2;
+    const int t_ld = sub16 & 3;
+    const int pad_cols = (actual_cols + 7) & ~7;
+    const int nsteps = (pad_cols + 15) >> 4;
+    const size_t hsb_off = (size_t) (8 * sb + 4 * n) * kQ81;
+    for (int step = 0; step < nsteps; ++step) {
+        const int col = step * 16 + c_in16;
+        if (col < actual_cols) {
+            const uint8_t* bp = x_cta + (size_t) col * xrow + hsb_off + blk * kQ81;
+            const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(bp + 4) + t_ld);
+            const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(bp + 20) + t_ld);
+            xq4[(blk * 64 + (col ^ blk)) * 4 + t_ld] = make_uint2(w0, w1);
+            if (t_ld == 0) xd84[blk * 64 + col] = __low2half(__ldg(reinterpret_cast<const __half2*>(bp)));
+        } else if (col < pad_cols) {
+            xq4[(blk * 64 + (col ^ blk)) * 4 + t_ld] = make_uint2(0u, 0u);
+            if (t_ld == 0) xd84[blk * 64 + col] = __float2half(0.0f);
+        }
+    }
+}
+
+__device__ __forceinline__ void dtc_half_sb_q6k_smem(float (&acc)[2][4], const uint8_t* const (&p)[2], int n, int g,
+                                                     int t, int mq, int actual_cols, const uint2* __restrict__ xq,
+                                                     const __half* __restrict__ xd8) {
+    uint32_t lw[2][4], hw[2][2], sw[2][2];
+    float dd[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t* ql = p[h] + 64 * n;
+        const uint8_t* qh = p[h] + 128 + 32 * n;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) lw[h][i] = ld32_b2(ql + 16 * i + 4 * t);
+        hw[h][0] = ld32_b2(qh + 4 * t);
+        hw[h][1] = ld32_b2(qh + 16 + 4 * t);
+        sw[h][0] = ld32_b2(p[h] + 192 + 8 * n);
+        sw[h][1] = ld32_b2(p[h] + 196 + 8 * n);
+        dd[h] = __half2float(*reinterpret_cast<const __half*>(p[h] + 208));
+    }
+    const bool has_loc0 = (8 * mq < actual_cols);
+    const bool has_loc1 = (8 * (mq + 4) < actual_cols);
+    float part[2][4];
+#pragma unroll
+    for (int loc = 0; loc < 2; ++loc)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) part[loc][q] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int sh = 4 * (i >> 1), sq = 2 * i, li = 2 * (i & 1);
+        uint32_t lo[2], hi[2];
+        int sc0[2], sc1[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            lo[h] = __vsub4(((lw[h][li] >> sh) & 0x0f0f0f0fu) | (((hw[h][0] >> sq) & 0x03030303u) << 4), 0x20202020u);
+            hi[h] = __vsub4(((lw[h][li + 1] >> sh) & 0x0f0f0f0fu) | (((hw[h][1] >> sq) & 0x03030303u) << 4),
+                            0x20202020u);
+            sc0[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1));
+            sc1[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1) + 1);
+        }
+        const int blk = 4 * n + i;
+        const int g_swiz = g ^ blk;
+        const uint2* xq_blk = xq + blk * 256;
+        const __half* xd8_blk = xd8 + blk * 64;
+        if (has_loc0) {
+            const int c0 = 8 * mq;
+            const uint2 bb = xq_blk[(c0 + g_swiz) * 4 + t];
+            const float2 d8f = __half22float2(*reinterpret_cast<const __half2*>(xd8_blk + c0 + 2 * t));
+            int e0[4], e1[4];
+            mma_k16(e0, lo[0], lo[1], bb.x);
+            mma_k16(e1, hi[0], hi[1], bb.y);
+            part[0][0] += d8f.x * (float) (sc0[0] * e0[0] + sc1[0] * e1[0]);
+            part[0][1] += d8f.y * (float) (sc0[0] * e0[1] + sc1[0] * e1[1]);
+            part[0][2] += d8f.x * (float) (sc0[1] * e0[2] + sc1[1] * e1[2]);
+            part[0][3] += d8f.y * (float) (sc0[1] * e0[3] + sc1[1] * e1[3]);
+        }
+        if (has_loc1) {
+            const int c1 = 8 * (mq + 4);
+            const uint2 bb = xq_blk[(c1 + g_swiz) * 4 + t];
+            const float2 d8f = __half22float2(*reinterpret_cast<const __half2*>(xd8_blk + c1 + 2 * t));
+            int e0[4], e1[4];
+            mma_k16(e0, lo[0], lo[1], bb.x);
+            mma_k16(e1, hi[0], hi[1], bb.y);
+            part[1][0] += d8f.x * (float) (sc0[0] * e0[0] + sc1[0] * e1[0]);
+            part[1][1] += d8f.y * (float) (sc0[0] * e0[1] + sc1[0] * e1[1]);
+            part[1][2] += d8f.x * (float) (sc0[1] * e0[2] + sc1[1] * e1[2]);
+            part[1][3] += d8f.y * (float) (sc0[1] * e0[3] + sc1[1] * e1[3]);
+        }
+    }
+    if (has_loc0) {
+        acc[0][0] += dd[0] * part[0][0];
+        acc[0][1] += dd[0] * part[0][1];
+        acc[0][2] += dd[1] * part[0][2];
+        acc[0][3] += dd[1] * part[0][3];
+    }
+    if (has_loc1) {
+        acc[1][0] += dd[0] * part[1][0];
+        acc[1][1] += dd[0] * part[1][1];
+        acc[1][2] += dd[1] * part[1][2];
+        acc[1][3] += dd[1] * part[1][3];
+    }
+}
+
+__device__ __forceinline__ void dtc_half_sb_q6k_smem_gw1(float (&acc)[4], const uint8_t* const (&p)[2], int n, int g,
+                                                         int t, int c0, int blk_off, const uint2* __restrict__ xq,
+                                                         const __half* __restrict__ xd8) {
+    uint32_t lw[2][4], hw[2][2], sw[2][2];
+    float dd[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t* ql = p[h] + 64 * n;
+        const uint8_t* qh = p[h] + 128 + 32 * n;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) lw[h][i] = ld32_b2(ql + 16 * i + 4 * t);
+        hw[h][0] = ld32_b2(qh + 4 * t);
+        hw[h][1] = ld32_b2(qh + 16 + 4 * t);
+        sw[h][0] = ld32_b2(p[h] + 192 + 8 * n);
+        sw[h][1] = ld32_b2(p[h] + 196 + 8 * n);
+        dd[h] = __half2float(*reinterpret_cast<const __half*>(p[h] + 208));
+    }
+    float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int sh = 4 * (i >> 1), sq = 2 * i, li = 2 * (i & 1);
+        uint32_t lo[2], hi[2];
+        int sc0[2], sc1[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            lo[h] = __vsub4(((lw[h][li] >> sh) & 0x0f0f0f0fu) | (((hw[h][0] >> sq) & 0x03030303u) << 4), 0x20202020u);
+            hi[h] = __vsub4(((lw[h][li + 1] >> sh) & 0x0f0f0f0fu) | (((hw[h][1] >> sq) & 0x03030303u) << 4),
+                            0x20202020u);
+            sc0[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1));
+            sc1[h] = sbyte_of(sw[h][i >> 1], 2 * (i & 1) + 1);
+        }
+        const int blk = blk_off + i;
+        const uint2 bb = xq[(blk * 64 + c0 + (g ^ blk)) * 4 + t];
+        const float2 d8f = __half22float2(*reinterpret_cast<const __half2*>(xd8 + blk * 64 + c0 + 2 * t));
+        int e0[4], e1[4];
+        mma_k16(e0, lo[0], lo[1], bb.x);
+        mma_k16(e1, hi[0], hi[1], bb.y);
+        part[0] += d8f.x * (float) (sc0[0] * e0[0] + sc1[0] * e1[0]);
+        part[1] += d8f.y * (float) (sc0[0] * e0[1] + sc1[0] * e1[1]);
+        part[2] += d8f.x * (float) (sc0[1] * e0[2] + sc1[1] * e1[2]);
+        part[3] += d8f.y * (float) (sc0[1] * e0[3] + sc1[1] * e1[3]);
+    }
+    acc[0] += dd[0] * part[0];
+    acc[1] += dd[0] * part[1];
+    acc[2] += dd[1] * part[2];
+    acc[3] += dd[1] * part[3];
+}
+
+#endif
+
+// 3-CTA/SM 8 M-eighths (G_W=1) N_TILE=32 persistent pairing kernel (grid = min(ntiles*nm, 3*SM) = 564 on PRO 6000).
+// Pairs adjacent iter tiles (tileA, tileB) with same m_baseA for 2x X reuse, 1.0x weights, pre-PDL weight issue,
+// and overlapped next_sb prefetch. SMEM = 32,768 B (<= 33,792 B -> 3 CTAs/SM), <= 80 regs, 0 spills.
+template<bool IS_PAIR>
+__global__ void __launch_bounds__(256, 3) dtc_q6k_m8_n32_eo_kernel(const __grid_constant__ PairMat m0,
+                                                                   const __grid_constant__ PairMat m1,
+                                                                   const uint8_t* __restrict__ x, int n_in,
+                                                                   int ncols, int nm_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int RS1 = 240, SLOT1 = 16 * RS1;  // 3,840 B
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* ring = smem;                                       // 2 * 3,840 = 7,680 B
+    uint8_t* x_union = smem + 2 * SLOT1;                        // 8,704 B
+    uint2* xq4 = reinterpret_cast<uint2*>(x_union);             // 8,192 B
+    __half* xd84 = reinterpret_cast<__half*>(x_union + 8192);   // 512 B
+    float* out_sm = reinterpret_cast<float*>(x_union);          // 8,192 B <= 8,704 B
+    float* a0_sm = reinterpret_cast<float*>(x_union + 8704);    // 16,384 B -> TOTAL 32,768 B!
+
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int c0 = 8 * wp;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const size_t row_bytes = (size_t) (n_in / 256) * 210;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int nt0 = (m0.n_out + 15) / 16;
+    const int ntiles = IS_PAIR ? (nt0 + (m1.n_out + 15) / 16) : nt0;
+    const int total_work = ntiles * nm_tiles;
+    const int blk = (int) blockIdx.x, nblk = (int) gridDim.x;
+    const int mine = blk < total_work ? (total_work - 1 - blk) / nblk + 1 : 0;
+    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+
+    auto get_mat = [&](int tile, const uint8_t*& w_out, float*& y_out, int& n_out, int& row0) {
+        if constexpr (IS_PAIR) {
+            const bool sec = tile >= nt0;
+            const PairMat& m = sec ? m1 : m0;
+            w_out = m.w; y_out = m.y; n_out = m.n_out;
+            row0 = (sec ? tile - nt0 : tile) * 16;
+        } else {
+            w_out = m0.w; y_out = m0.y; n_out = m0.n_out; row0 = tile * 16;
+        }
+    };
+
+    if (mine == 0) { pdl_wait(); pdl_launch_dependents(); return; }
+
+    // Pre-issue first step's sbi=0, c=0 weights BEFORE pdl_wait()
+    {
+        const int tA0 = blk / nm_tiles;
+        const int mA0 = (blk - tA0 * nm_tiles) * 64;
+        const uint8_t *wA0, *wB0; float *yA0, *yB0; int nA0, rA0, nB0, rB0;
+        get_mat(tA0, wA0, yA0, nA0, rA0);
+        dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA0, row_bytes, rA0, nA0, 0, tid);
+        if (mine > 1) {
+            const int workB0 = blk + nblk;
+            const int tB0 = workB0 / nm_tiles;
+            if ((workB0 - tB0 * nm_tiles) * 64 == mA0) {
+                get_mat(tB0, wB0, yB0, nB0, rB0);
+                dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB0, row_bytes, rB0, nB0, 0, tid);
+            }
+        }
+        commit();
+    }
+    pdl_wait();
+
+    int iter = 0;
+    while (iter < mine) {
+        const int workA = blk + iter * nblk;
+        const int tileA = workA / nm_tiles;
+        const int m_baseA = (workA - tileA * nm_tiles) * 64;
+        bool hasB = false;
+        int tileB = tileA;
+        if (iter + 1 < mine) {
+            const int workB = blk + (iter + 1) * nblk;
+            const int tB = workB / nm_tiles;
+            if ((workB - tB * nm_tiles) * 64 == m_baseA) { hasB = true; tileB = tB; }
+        }
+        const int actual_cols = min(64, ncols - m_baseA);
+        const bool active = (c0 < actual_cols);
+        const uint8_t* x_cta = x + (size_t) m_baseA * xrow;
+        const uint8_t *wA, *wB;
+        float *yA, *yB;
+        int n_outA, row0A, n_outB, row0B;
+        get_mat(tileA, wA, yA, n_outA, row0A);
+        get_mat(tileB, wB, yB, n_outB, row0B);
+        const int rA0 = min(row0A + g, n_outA - 1), rA1 = min(row0A + g + 8, n_outA - 1);
+        const int rB0 = min(row0B + g, n_outB - 1), rB1 = min(row0B + g + 8, n_outB - 1);
+        const int step_iters = hasB ? 2 : 1;
+        const bool is_last = (iter + step_iters >= mine);
+
+        if (iter != 0) {
+            dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA, row_bytes, row0A, n_outA, 0, tid);
+            if (hasB) dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB, row_bytes, row0B, n_outB, 0, tid);
+            commit();
+        }
+
+        for (int sbi = 0; sbi < 2; ++sbi) {
+            for (int par = 0; par < 2; ++par) {
+                float aA[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+                float aB[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+                for (int c = par; c < nchunk; c += 2) {
+                    const int sb = 2 * c + sbi;
+                    dtc_stage_x_hsb_bal(xq4, xd84, x_cta, xrow, sb, 0, actual_cols, tid);
+                    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                    __syncthreads();
+
+                    const uint8_t* slA = ring + 0 * SLOT1;
+                    const uint8_t* slB = ring + 1 * SLOT1;
+                    const uint8_t* const pA[2] = {
+                        slA + g * RS1 + ((uintptr_t) (wA + (size_t) rA0 * row_bytes + (size_t) sb * 210) & 15),
+                        slA + (g + 8) * RS1 + ((uintptr_t) (wA + (size_t) rA1 * row_bytes + (size_t) sb * 210) & 15)};
+                    const uint8_t* const pB[2] = {
+                        slB + g * RS1 + ((uintptr_t) (wB + (size_t) rB0 * row_bytes + (size_t) sb * 210) & 15),
+                        slB + (g + 8) * RS1 + ((uintptr_t) (wB + (size_t) rB1 * row_bytes + (size_t) sb * 210) & 15)};
+                    if (active) {
+                        dtc_half_sb_q6k_smem_gw1(aA[0], pA, 0, g, t, c0, 0, xq4, xd84);
+                        if (hasB) dtc_half_sb_q6k_smem_gw1(aB[0], pB, 0, g, t, c0, 0, xq4, xd84);
+                    }
+                    __syncthreads();
+                    dtc_stage_x_hsb_bal(xq4, xd84, x_cta, xrow, sb, 1, actual_cols, tid);
+                    __syncthreads();
+                    if (active) {
+                        dtc_half_sb_q6k_smem_gw1(aA[1], pA, 1, g, t, c0, 0, xq4, xd84);
+                        if (hasB) dtc_half_sb_q6k_smem_gw1(aB[1], pB, 1, g, t, c0, 0, xq4, xd84);
+                    }
+                    __syncthreads();
+                    int next_sb = -1;
+                    if (c + 2 < nchunk) next_sb = 2 * (c + 2) + sbi;
+                    else if (par == 0 && 1 < nchunk) next_sb = 2 + sbi;
+                    else if (sbi == 0) next_sb = 1;
+                    if (next_sb >= 0) {
+                        dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA, row_bytes, row0A, n_outA, next_sb, tid);
+                        if (hasB) dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB, row_bytes, row0B, n_outB, next_sb, tid);
+                        commit();
+                    }
+                }
+                if (par == 0) {
+                    if (active) {
+#pragma unroll
+                        for (int nn = 0; nn < 2; ++nn) {
+                            float* dstA = a0_sm + nn * 1024;
+                            dstA[g * 64 + c0 + 2 * t] = aA[nn][0];
+                            dstA[g * 64 + c0 + 2 * t + 1] = aA[nn][1];
+                            dstA[(g + 8) * 64 + c0 + 2 * t] = aA[nn][2];
+                            dstA[(g + 8) * 64 + c0 + 2 * t + 1] = aA[nn][3];
+                            if (hasB) {
+                                float* dstB = a0_sm + (2 + nn) * 1024;
+                                dstB[g * 64 + c0 + 2 * t] = aB[nn][0];
+                                dstB[g * 64 + c0 + 2 * t + 1] = aB[nn][1];
+                                dstB[(g + 8) * 64 + c0 + 2 * t] = aB[nn][2];
+                                dstB[(g + 8) * 64 + c0 + 2 * t + 1] = aB[nn][3];
+                            }
+                        }
+                    }
+                } else {
+                    if (active) {
+                        auto fin_tile = [&](int tslot, const float (&aa)[2][4]) {
+                            const float* s0 = a0_sm + (tslot * 2) * 1024;
+                            const float* s1 = a0_sm + (tslot * 2 + 1) * 1024;
+                            float* os = out_sm + tslot * 1024;
+                            const int i0 = g * 64 + c0 + 2 * t, i1 = i0 + 1;
+                            const int i2 = (g + 8) * 64 + c0 + 2 * t, i3 = i2 + 1;
+                            os[i0] = (s0[i0] + aa[0][0]) + (s1[i0] + aa[1][0]);
+                            os[i1] = (s0[i1] + aa[0][1]) + (s1[i1] + aa[1][1]);
+                            os[i2] = (s0[i2] + aa[0][2]) + (s1[i2] + aa[1][2]);
+                            os[i3] = (s0[i3] + aa[0][3]) + (s1[i3] + aa[1][3]);
+                        };
+                        fin_tile(0, aA);
+                        if (hasB) fin_tile(1, aB);
+                    }
+                    if (sbi == 1 && is_last) pdl_launch_dependents();
+                    __syncthreads();
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int idx = tid + e * 256;
+                        const int row = idx & 15;
+                        const int col_in_cta = idx >> 4;
+                        const int col = m_baseA + col_in_cta;
+                        const int sm_idx = row * 64 + col_in_cta;
+                        if (col < ncols) {
+                            if (row0A + row < n_outA) {
+                                float* p = &yA[(size_t) col * n_outA + row0A + row];
+                                if (sbi == 0) *p = out_sm[sm_idx];
+                                else *p = *p + out_sm[sm_idx];
+                            }
+                            if (hasB && row0B + row < n_outB) {
+                                float* p = &yB[(size_t) col * n_outB + row0B + row];
+                                if (sbi == 0) *p = out_sm[1024 + sm_idx];
+                                else *p = *p + out_sm[1024 + sm_idx];
+                            }
+                        }
+                    }
+                    if (!(sbi == 1 && is_last)) __syncthreads();
+                }
+            }
+        }
+        iter += step_iters;
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+// 2-CTA/SM 4 M-quarters x 2 n, 1-SB SMEM-staged X, N-tile=32 persistent pairing kernel for large single Q6_K matrices
+// (e.g. q_proj: 8192 x 2048). SMEM = 33,280 B, 119 regs, 0 spills, 0 stack, pre-PDL weight issue, 2x X reuse.
+template<bool IS_PAIR>
+__global__ void __launch_bounds__(256, 2) dtc_q6k_n32_2cta_kernel(const __grid_constant__ PairMat m0,
+                                                                  const __grid_constant__ PairMat m1,
+                                                                  const uint8_t* __restrict__ x, int n_in, int ncols,
+                                                                  int nm_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int RS1 = 240, SLOT1 = 16 * RS1;
+    constexpr int X_BYTES = 17408;
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* ring = smem;
+    uint8_t* x_union = smem + 2 * SLOT1;
+    uint2* xq = reinterpret_cast<uint2*>(x_union);
+    __half* xd8 = reinterpret_cast<__half*>(x_union + 16384);
+    float* tmp_red = reinterpret_cast<float*>(x_union);
+    float* red = reinterpret_cast<float*>(x_union + X_BYTES);
+
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int mq = wp >> 1, n = wp & 1;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const size_t row_bytes = (size_t) (n_in / 256) * 210;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int nt0 = (m0.n_out + 15) / 16;
+    const int ntiles = IS_PAIR ? (nt0 + (m1.n_out + 15) / 16) : nt0;
+    const int total_work = ntiles * nm_tiles;
+    const int blk = (int) blockIdx.x, nblk = (int) gridDim.x;
+    const int mine = blk < total_work ? (total_work - 1 - blk) / nblk + 1 : 0;
+
+    auto get_mat = [&](int tile, const uint8_t*& w_out, float*& y_out, int& n_out, int& row0) {
+        if constexpr (IS_PAIR) {
+            const bool sec = tile >= nt0;
+            const PairMat& m = sec ? m1 : m0;
+            w_out = m.w; y_out = m.y; n_out = m.n_out;
+            row0 = (sec ? tile - nt0 : tile) * 16;
+        } else {
+            w_out = m0.w; y_out = m0.y; n_out = m0.n_out; row0 = tile * 16;
+        }
+    };
+    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+
+    if (mine == 0) { pdl_wait(); pdl_launch_dependents(); return; }
+
+    {
+        const int tA0 = blk / nm_tiles;
+        const int mA0 = (blk - tA0 * nm_tiles) * 64;
+        const uint8_t *wA0, *wB0; float *yA0, *yB0; int nA0, rA0, nB0, rB0;
+        get_mat(tA0, wA0, yA0, nA0, rA0);
+        dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA0, row_bytes, rA0, nA0, 0, tid);
+        if (mine > 1) {
+            const int workB0 = blk + nblk;
+            const int tB0 = workB0 / nm_tiles;
+            if ((workB0 - tB0 * nm_tiles) * 64 == mA0) {
+                get_mat(tB0, wB0, yB0, nB0, rB0);
+                dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB0, row_bytes, rB0, nB0, 0, tid);
+            }
+        }
+        commit();
+    }
+    pdl_wait();
+
+    int iter = 0;
+    while (iter < mine) {
+        const int workA = blk + iter * nblk;
+        const int tileA = workA / nm_tiles;
+        const int m_baseA = (workA - tileA * nm_tiles) * 64;
+        bool do_pair = false;
+        int tileB = tileA;
+        if (iter + 1 < mine) {
+            const int workB = blk + (iter + 1) * nblk;
+            const int tB = workB / nm_tiles;
+            if ((workB - tB * nm_tiles) * 64 == m_baseA) { do_pair = true; tileB = tB; }
+        }
+        const int actual_cols = min(64, ncols - m_baseA);
+        const uint8_t* x_cta = x + (size_t) m_baseA * xrow;
+        const uint8_t *wA, *wB;
+        float *yA, *yB;
+        int n_outA, row0A, n_outB, row0B;
+        get_mat(tileA, wA, yA, n_outA, row0A);
+        get_mat(tileB, wB, yB, n_outB, row0B);
+        const int rA0 = min(row0A + g, n_outA - 1), rA1 = min(row0A + g + 8, n_outA - 1);
+        const int rB0 = min(row0B + g, n_outB - 1), rB1 = min(row0B + g + 8, n_outB - 1);
+        const int step_iters = do_pair ? 2 : 1;
+        const bool is_last = (iter + step_iters >= mine);
+
+        if (iter != 0) {
+            dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA, row_bytes, row0A, n_outA, 0, tid);
+            if (do_pair) dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB, row_bytes, row0B, n_outB, 0, tid);
+            commit();
+        }
+
+        for (int sbi = 0; sbi < 2; ++sbi) {
+            float a0A[2][4], a1A[2][4], a0B[2][4], a1B[2][4];
+#pragma unroll
+            for (int loc = 0; loc < 2; ++loc)
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    a0A[loc][q] = a1A[loc][q] = a0B[loc][q] = a1B[loc][q] = 0.0f;
+
+            for (int k = 0; k < nchunk; ++k) {
+                const int sb = 2 * k + sbi;
+                dtc_stage_x_sb_bal(xq, xd8, x_cta, xrow, sb, actual_cols, wp, lane);
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                __syncthreads();
+
+                {
+                    const uint8_t* sl = ring + 0 * SLOT1;
+                    const uint8_t* const p[2] = {
+                        sl + g * RS1 + ((uintptr_t) (wA + (size_t) rA0 * row_bytes + (size_t) sb * 210) & 15),
+                        sl + (g + 8) * RS1 + ((uintptr_t) (wA + (size_t) rA1 * row_bytes + (size_t) sb * 210) & 15)};
+                    if (k & 1) dtc_half_sb_q6k_smem(a1A, p, n, g, t, mq, actual_cols, xq, xd8);
+                    else dtc_half_sb_q6k_smem(a0A, p, n, g, t, mq, actual_cols, xq, xd8);
+                }
+                if (do_pair) {
+                    const uint8_t* sl = ring + 1 * SLOT1;
+                    const uint8_t* const p[2] = {
+                        sl + g * RS1 + ((uintptr_t) (wB + (size_t) rB0 * row_bytes + (size_t) sb * 210) & 15),
+                        sl + (g + 8) * RS1 + ((uintptr_t) (wB + (size_t) rB1 * row_bytes + (size_t) sb * 210) & 15)};
+                    if (k & 1) dtc_half_sb_q6k_smem(a1B, p, n, g, t, mq, actual_cols, xq, xd8);
+                    else dtc_half_sb_q6k_smem(a0B, p, n, g, t, mq, actual_cols, xq, xd8);
+                }
+                __syncthreads();
+                if (k + 1 < nchunk) {
+                    const int sbn = 2 * (k + 1) + sbi;
+                    dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA, row_bytes, row0A, n_outA, sbn, tid);
+                    if (do_pair) dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB, row_bytes, row0B, n_outB, sbn, tid);
+                    commit();
+                } else if (sbi == 0) {
+                    dtc_issue_1sb_q6k(ring + 0 * SLOT1, wA, row_bytes, row0A, n_outA, 1, tid);
+                    if (do_pair) dtc_issue_1sb_q6k(ring + 1 * SLOT1, wB, row_bytes, row0B, n_outB, 1, tid);
+                    commit();
+                }
+            }
+
+            auto store_wt = [&](int tslot, const float (&aa0)[2][4], const float (&aa1)[2][4]) {
+                float* tw = tmp_red + (tslot * 2 + n) * 1024;
+#pragma unroll
+                for (int loc = 0; loc < 2; ++loc) {
+                    const int cbase = 8 * (mq + 4 * loc);
+                    tw[g * 64 + cbase + 2 * t] = aa0[loc][0] + aa1[loc][0];
+                    tw[g * 64 + cbase + 2 * t + 1] = aa0[loc][1] + aa1[loc][1];
+                    tw[(g + 8) * 64 + cbase + 2 * t] = aa0[loc][2] + aa1[loc][2];
+                    tw[(g + 8) * 64 + cbase + 2 * t + 1] = aa0[loc][3] + aa1[loc][3];
+                }
+            };
+            store_wt(0, a0A, a1A);
+            if (do_pair) store_wt(1, a0B, a1B);
+            if (sbi == 1 && is_last) pdl_launch_dependents();
+            __syncthreads();
+
+            if (sbi == 0) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int idx = tid + e * 256;
+                    red[idx] = tmp_red[idx] + tmp_red[1024 + idx];
+                    if (do_pair) red[1024 + idx] = tmp_red[2048 + idx] + tmp_red[3072 + idx];
+                }
+                __syncthreads();
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int idx = tid + e * 256;
+                    const int row = idx & 15;
+                    const int col_in_cta = idx >> 4;
+                    const int col = m_baseA + col_in_cta;
+                    const int sm_idx = row * 64 + col_in_cta;
+                    if (col < ncols) {
+                        if (row0A + row < n_outA) {
+                            const float s1 = tmp_red[sm_idx] + tmp_red[1024 + sm_idx];
+                            yA[(size_t) col * n_outA + row0A + row] = red[sm_idx] + s1;
+                        }
+                        if (do_pair && row0B + row < n_outB) {
+                            const float s1 = tmp_red[2048 + sm_idx] + tmp_red[3072 + sm_idx];
+                            yB[(size_t) col * n_outB + row0B + row] = red[1024 + sm_idx] + s1;
+                        }
+                    }
+                }
+                if (!is_last) __syncthreads();
+            }
+        }
+        iter += step_iters;
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+static int dense_tc_mtile_smem_x_mode() {
+    return (int) basalt::core::exp_flag("dense_tc_mtile_smem_x", 0.0);
+}
+
+template<bool IS_PAIR>
+void launch_q6k_m8_n32_eo(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cudaStream_t s) {
+    constexpr int kSmem = 32768;
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dtc_q6k_m8_n32_eo_kernel<IS_PAIR>, 256, (size_t) kSmem);
+    if (occ < 1) occ = 1;
+    const int ntiles = IS_PAIR ? ((m0.n_out + 15) / 16 + (m1.n_out + 15) / 16) : ((m0.n_out + 15) / 16);
+    const int nm_tiles = (ncols + 63) / 64;
+    const int grid = dense_tc_mtile::choose_grid(ntiles * nm_tiles, sm_count(), occ);
+    launch_pdl(dtc_q6k_m8_n32_eo_kernel<IS_PAIR>, dim3((unsigned) grid), dim3(256), (size_t) kSmem, s,
+               m0, m1, (const uint8_t*) x, n_in, ncols, nm_tiles);
+}
+
+template<bool IS_PAIR>
+void launch_q6k_n32_2cta(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cudaStream_t s) {
+    constexpr int kSmem = 33280;
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dtc_q6k_n32_2cta_kernel<IS_PAIR>, 256, (size_t) kSmem);
+    if (occ < 1) occ = 1;
+    const int ntiles = IS_PAIR ? ((m0.n_out + 15) / 16 + (m1.n_out + 15) / 16) : ((m0.n_out + 15) / 16);
+    const int nm_tiles = (ncols + 63) / 64;
+    const int grid = dense_tc_mtile::choose_grid(ntiles * nm_tiles, sm_count(), occ);
+    launch_pdl(dtc_q6k_n32_2cta_kernel<IS_PAIR>, dim3((unsigned) grid), dim3(256), (size_t) kSmem, s,
+               m0, m1, (const uint8_t*) x, n_in, ncols, nm_tiles);
+}
+
+template<int TYPE, int G_W>
+__global__ void __launch_bounds__(256, 2) dense_tc_mtile_kernel(const uint8_t* __restrict__ w,
+                                                                const uint8_t* __restrict__ x, float* __restrict__ y,
+                                                                int n_in, int n_out, int ncols, int nm_tiles,
+                                                                int is_one) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    dense_tc_mtile_block<TYPE, G_W>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, nm_tiles,
+                                    is_one != 0);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+template<int G_W, bool LQ>
+__global__ void __launch_bounds__(256, 2) dense_tc_pair_mtile_kernel(const __grid_constant__ PairMat m0,
+                                                                     const __grid_constant__ PairMat m1,
+                                                                     const uint8_t* __restrict__ x, int n_in,
+                                                                     int ncols, int nm_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    dense_tc_pair_mtile_block<G_W, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols, nm_tiles);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+static int dense_tc_mtile_mode() {
+    return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", 0.0);
+}
+
+static int dense_tc_mtile_min_ncols() {
+    const int v = (int) basalt::core::exp_flag("dense_tc_mtile_min_ncols", (double) (kMaxCols + 1));
+    return v > kMaxCols ? v : (kMaxCols + 1);
+}
+
+template<int TYPE, int G_W>
+void launch_mtile_gw(const void* w, const void* x, float* y, int n_in, int n_out, int ncols,
+                     const dense_tc_mtile::LaunchPlan& plan, bool is_one, cudaStream_t s) {
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_mtile");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_tc_mtile_kernel<TYPE, G_W>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, dense_tc_mtile::kSmemLimit),
+                     "dense_tc_mtile");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_mtile_kernel<TYPE, G_W>, dense_tc_mtile::kThreads,
+                                                  (size_t) plan.smem);
+    const int grid = dense_tc_mtile::choose_grid(plan.total_work, sm_count(), occ);
+    launch_pdl(dense_tc_mtile_kernel<TYPE, G_W>, dim3((unsigned) grid), dim3(dense_tc_mtile::kThreads),
+               (size_t) plan.smem, s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, plan.nm_tiles,
+               is_one ? 1 : 0);
+}
+
+template<int G_W, bool LQ>
+void launch_pair_mtile_gw(PairMat m0, PairMat m1, const void* x, int n_in, int ncols,
+                          const dense_tc_mtile::LaunchPlan& plan, cudaStream_t s) {
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_pair_mtile");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_tc_pair_mtile_kernel<G_W, LQ>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, dense_tc_mtile::kSmemLimit),
+                     "dense_tc_pair_mtile");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_pair_mtile_kernel<G_W, LQ>, dense_tc_mtile::kThreads,
+                                                  (size_t) plan.smem);
+    const int grid = dense_tc_mtile::choose_grid(plan.total_work, sm_count(), occ);
+    launch_pdl(dense_tc_pair_mtile_kernel<G_W, LQ>, dim3((unsigned) grid), dim3(dense_tc_mtile::kThreads),
+               (size_t) plan.smem, s, m0, m1, (const uint8_t*) x, n_in, ncols, plan.nm_tiles);
+}
+
 template<int TYPE, int S, int MT, int KS>
 void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const size_t smem = smem_bytes<TYPE, S, MT, KS>();
@@ -1109,6 +2519,62 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     }
 }
 
+template<int TYPE>
+bool try_launch_mtile(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int mode,
+                      cudaStream_t s) {
+    const bool is_one = one_ok<TYPE>(w, n_in, n_out);
+    const bool is_tile = !is_one && TYPE != 21 && ((uintptr_t) w & 15) == 0 &&
+                         2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024;
+    if (!is_one && !is_tile) return false;
+    const int ntiles = (n_out + 15) / 16;
+    if constexpr (TYPE == 14) {
+        if (dense_tc_mtile_smem_x_mode() != 0 && !is_one && ntiles >= 256 && n_in >= 1024 && ncols >= 32) {
+            const PairMat m0{(const uint8_t*) w, y, 14, n_out};
+            launch_q6k_n32_2cta<false>(m0, m0, x, n_in, ncols, s);
+            return true;
+        }
+    }
+    const int max_gw = (TYPE == 8) ? 2 : 4;
+    const auto plan = dense_tc_mtile::choose_plan(Fmt<TYPE>::SB, TYPE == 21, ntiles, ncols, sm_count(), mode, max_gw);
+    if (plan.g_w == 0) return false;
+    if (plan.g_w == 4) {
+        if constexpr (TYPE != 8) launch_mtile_gw<TYPE, 4>(w, x, y, n_in, n_out, ncols, plan, is_one, s);
+    } else if (plan.g_w == 2) {
+        launch_mtile_gw<TYPE, 2>(w, x, y, n_in, n_out, ncols, plan, is_one, s);
+    } else {
+        launch_mtile_gw<TYPE, 1>(w, x, y, n_in, n_out, ncols, plan, is_one, s);
+    }
+    return true;
+}
+
+bool try_launch_pair_mtile(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                           const void* x_q8_1, int n_in, int ncols, int mode, cudaStream_t s) {
+    const int smem_x_mode = dense_tc_mtile_smem_x_mode();
+    if (t0 == 14 && t1 == 14 && smem_x_mode != 0 && n_in >= 1024 && ncols >= 32) {
+        const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
+        if (smem_x_mode == 2) launch_q6k_n32_2cta<true>(m0, m1, x_q8_1, n_in, ncols, s);
+        else launch_q6k_m8_n32_eo<true>(m0, m1, x_q8_1, n_in, ncols, s);
+        return true;
+    }
+    const bool lq = t0 == 11 || t0 == 42 || t0 == 8 || t1 == 11 || t1 == 42 || t1 == 8;
+    const int sb0 = sb_bytes_lq(t0), sb1 = sb_bytes_lq(t1);
+    const int max_sb = sb0 > sb1 ? sb0 : sb1;
+    const int ntiles = (n_out0 + 15) / 16 + (n_out1 + 15) / 16;
+    const int max_gw = lq ? 2 : 4;
+    const auto plan = dense_tc_mtile::choose_plan(max_sb, t0 == 21 || t1 == 21, ntiles, ncols, sm_count(), mode, max_gw);
+    if (plan.g_w == 0) return false;
+    const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
+    if (lq) {
+        if (plan.g_w == 2) launch_pair_mtile_gw<2, true>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+        else launch_pair_mtile_gw<1, true>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+    } else {
+        if (plan.g_w == 4) launch_pair_mtile_gw<4, false>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+        else if (plan.g_w == 2) launch_pair_mtile_gw<2, false>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+        else launch_pair_mtile_gw<1, false>(m0, m1, x_q8_1, n_in, ncols, plan, s);
+    }
+    return true;
+}
+
 #endif
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -1154,6 +2620,36 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const int raw_mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    const int mtile_mode = (raw_mtile_mode != 0 && ncols >= dense_tc_mtile_min_ncols()) ? raw_mtile_mode : 0;
+    if (mtile_mode != 0) {
+        if (!dense_tc_supported(type, n_in, n_out, w) || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
+            ((uintptr_t) x & 3) != 0) {
+            basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out,
+                               ncols);
+            std::exit(1);
+        }
+        const auto s = (cudaStream_t) stream;
+        bool launched = false;
+        switch (type) {
+            case 12: launched = try_launch_mtile<12>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 13: launched = try_launch_mtile<13>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 14: launched = try_launch_mtile<14>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 21: launched = try_launch_mtile<21>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 11: launched = try_launch_mtile<11>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 42: launched = try_launch_mtile<42>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            case 8:  launched = try_launch_mtile<8>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+            default: launched = try_launch_mtile<23>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
+        }
+        if (launched) {
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "dense_tc: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
@@ -1216,6 +2712,24 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+    const int raw_mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
+    const int mtile_mode = (raw_mtile_mode != 0 && ncols >= dense_tc_mtile_min_ncols()) ? raw_mtile_mode : 0;
+    if (mtile_mode != 0) {
+        if (!dense_tc_pair_supported(t0, t1, n_in) || n_out0 < 1 || n_out1 < 1 || ((uintptr_t) w0 & 15) != 0 ||
+            ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
+            basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
+            std::exit(1);
+        }
+        if (try_launch_pair_mtile(t0, w0, y0, n_out0, t1, w1, y1, n_out1, x_q8_1, n_in, ncols, mtile_mode,
+                                  (cudaStream_t) stream)) {
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
     const size_t xrow = (size_t) (n_in / 32) * 36;
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,
