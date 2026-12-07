@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/packed_byte.hpp"
@@ -1973,6 +1974,255 @@ __global__ void __launch_bounds__(256) native_q80_mma_wide_kernel(const Q80Block
 #endif
 }
 
+// Opt-in (--exp native_q80_unmasked_mma=1): packed-Q8_0 (n_in=2048, ncols=9..64) single-pass
+// M-batched unmasked 1-MMA/block (m16n8k32) kernel, BM=128 (8 warps x 16 rows), 2 CTAs/SM:
+// - 16B cp.async.cg coalesced W staging (K_TILE=8 = 272 B/row = 17 x 16B) with step-0 before pdl_wait
+// - Bank-conflict-free SMEM X (K_TILE=4) with register prefetch of the second 4-block half
+// - 2-wide software-pipelined MMA/FMA inner loop, <=114 regs, 0 spills, 2-batch STG.128 epilogue
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void q80_cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+}
+__device__ __forceinline__ void q80_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void q80_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+__device__ __forceinline__ void q80_load_smem_block(
+    const uint8_t* row_ptr, int t, bool kb_odd, uint32_t& a0, uint32_t& a2, float& d) {
+    d = __half2float(*reinterpret_cast<const half*>(row_ptr));
+    if (kb_odd) {
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(row_ptr + 2);
+        a0 = q[t];
+        a2 = q[4 + t];
+    } else {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(row_ptr);
+        const uint32_t u0 = p[t], u1 = p[t + 1];
+        const uint32_t u4 = p[4 + t], u5 = p[5 + t];
+        a0 = __funnelshift_r(u0, u1, 16);
+        a2 = __funnelshift_r(u4, u5, 16);
+    }
+}
+#endif
+
+template <int NT>
+__global__ void __launch_bounds__(256, 2) native_q80_mma_wide_unmasked_kernel(
+    const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+    float* __restrict__ y, int n_out, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int X_ITEMS = (4 * NT * 32 + 255) / 256;
+    constexpr int X_TOTAL = 4 * NT * 32;
+    union Smem {
+        struct {
+            alignas(16) uint8_t w[128][272];  // 34,816 B (128 rows x 8 blocks x 34 B)
+            uint2 xqs[4][NT][32];             // <= 8,192 B
+            float2 xd[4][NT][4];              // <= 1,024 B
+        } comp;
+        alignas(16) float out[32][128];       // 16,384 B (32 cols x 128 rows)
+    };
+    __shared__ Smem smem;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int blk_row0 = int(blockIdx.x) * 128;
+
+    float acc[NT][4];
+#pragma unroll
+    for (int ct = 0; ct < NT; ++ct)
+        acc[ct][0] = acc[ct][1] = acc[ct][2] = acc[ct][3] = 0.0f;
+
+    const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(w);
+
+    // Pre-issue step 0 weight loads before pdl_wait so HBM latency overlaps with preceding kernel.
+#pragma unroll 1
+    for (int idx = tid; idx < 128 * 17; idx += 256) {
+        const int r = idx / 17, c16 = idx - r * 17;
+        const int gr = min(blk_row0 + r, n_out - 1);
+        q80_cp_async_cg_16(&smem.comp.w[r][c16 * 16], w_bytes + (size_t)gr * 2176 + c16 * 16);
+    }
+    q80_cp_async_commit();
+    pdl_launch_dependents();
+    pdl_wait();
+
+    for (int step = 0; step < 8; ++step) {
+        if (step > 0) {
+            const size_t k_off = (size_t)step * 272;
+#pragma unroll 1
+            for (int idx = tid; idx < 128 * 17; idx += 256) {
+                const int r = idx / 17, c16 = idx - r * 17;
+                const int gr = min(blk_row0 + r, n_out - 1);
+                q80_cp_async_cg_16(&smem.comp.w[r][c16 * 16], w_bytes + (size_t)gr * 2176 + k_off + c16 * 16);
+            }
+            q80_cp_async_commit();
+        }
+
+        uint2 rx[X_ITEMS];
+        float rd[X_ITEMS];
+#pragma unroll
+        for (int it = 0; it < X_ITEMS; ++it) {
+            const int idx = tid + it * 256;
+            if (idx < X_TOTAL) {
+                const int ilane = idx & 31, ct_kb = idx >> 5, ct = ct_kb % NT, kb = ct_kb / NT;
+                const int ig = ilane >> 2, it_ = ilane & 3, col = ct * 8 + ig;
+                if (col < ncols) {
+                    const Q81Block& b0 = x[(size_t)col * Q80_WIDE_NB + (step * 8 + kb)];
+                    const uint32_t* q0 = reinterpret_cast<const uint32_t*>(b0.qs);
+                    smem.comp.xqs[kb][ct][ilane] = make_uint2(q0[it_], q0[4 + it_]);
+                    if (it_ == 0) reinterpret_cast<float*>(smem.comp.xd[kb][ct])[ig] = __low2float(b0.ds);
+
+                    const Q81Block& b1 = x[(size_t)col * Q80_WIDE_NB + (step * 8 + 4 + kb)];
+                    const uint32_t* q1 = reinterpret_cast<const uint32_t*>(b1.qs);
+                    rx[it] = make_uint2(q1[it_], q1[4 + it_]);
+                    if (it_ == 0) rd[it] = __low2float(b1.ds);
+                } else {
+                    smem.comp.xqs[kb][ct][ilane] = make_uint2(0u, 0u);
+                    if (it_ == 0) reinterpret_cast<float*>(smem.comp.xd[kb][ct])[ig] = 0.0f;
+                    rx[it] = make_uint2(0u, 0u);
+                    rd[it] = 0.0f;
+                }
+            }
+        }
+        q80_cp_async_wait0();
+        __syncthreads();
+
+        const uint8_t* swa = smem.comp.w[wp * 16 + g];
+        const uint8_t* swb = smem.comp.w[wp * 16 + g + 8];
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            uint32_t a0, a1, a2, a3;
+            float da, db;
+            q80_load_smem_block(swa + kb * 34, t, (kb & 1) != 0, a0, a2, da);
+            q80_load_smem_block(swb + kb * 34, t, (kb & 1) != 0, a1, a3, db);
+#pragma unroll
+            for (int ct0 = 0; ct0 < NT; ct0 += 2) {
+                int si0[4], si1[4];
+                const uint2 b0 = smem.comp.xqs[kb][ct0][lane];
+                const float2 dx0 = smem.comp.xd[kb][ct0][t];
+                qm_mma(si0, a0, a1, a2, a3, b0.x, b0.y);
+                float2 dx1;
+                if (ct0 + 1 < NT) {
+                    const uint2 b1 = smem.comp.xqs[kb][ct0 + 1][lane];
+                    dx1 = smem.comp.xd[kb][ct0 + 1][t];
+                    qm_mma(si1, a0, a1, a2, a3, b1.x, b1.y);
+                }
+                acc[ct0][0] += (da * dx0.x) * float(si0[0]);
+                acc[ct0][1] += (da * dx0.y) * float(si0[1]);
+                acc[ct0][2] += (db * dx0.x) * float(si0[2]);
+                acc[ct0][3] += (db * dx0.y) * float(si0[3]);
+                if (ct0 + 1 < NT) {
+                    acc[ct0 + 1][0] += (da * dx1.x) * float(si1[0]);
+                    acc[ct0 + 1][1] += (da * dx1.y) * float(si1[1]);
+                    acc[ct0 + 1][2] += (db * dx1.x) * float(si1[2]);
+                    acc[ct0 + 1][3] += (db * dx1.y) * float(si1[3]);
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int it = 0; it < X_ITEMS; ++it) {
+            const int idx = tid + it * 256;
+            if (idx < X_TOTAL) {
+                const int ilane = idx & 31, ct_kb = idx >> 5, ct = ct_kb % NT, kb = ct_kb / NT;
+                const int ig = ilane >> 2, it_ = ilane & 3;
+                smem.comp.xqs[kb][ct][ilane] = rx[it];
+                if (it_ == 0) reinterpret_cast<float*>(smem.comp.xd[kb][ct])[ig] = rd[it];
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            uint32_t a0, a1, a2, a3;
+            float da, db;
+            q80_load_smem_block(swa + (4 + kb) * 34, t, (kb & 1) != 0, a0, a2, da);
+            q80_load_smem_block(swb + (4 + kb) * 34, t, (kb & 1) != 0, a1, a3, db);
+#pragma unroll
+            for (int ct0 = 0; ct0 < NT; ct0 += 2) {
+                int si0[4], si1[4];
+                const uint2 b0 = smem.comp.xqs[kb][ct0][lane];
+                const float2 dx0 = smem.comp.xd[kb][ct0][t];
+                qm_mma(si0, a0, a1, a2, a3, b0.x, b0.y);
+                float2 dx1;
+                if (ct0 + 1 < NT) {
+                    const uint2 b1 = smem.comp.xqs[kb][ct0 + 1][lane];
+                    dx1 = smem.comp.xd[kb][ct0 + 1][t];
+                    qm_mma(si1, a0, a1, a2, a3, b1.x, b1.y);
+                }
+                acc[ct0][0] += (da * dx0.x) * float(si0[0]);
+                acc[ct0][1] += (da * dx0.y) * float(si0[1]);
+                acc[ct0][2] += (db * dx0.x) * float(si0[2]);
+                acc[ct0][3] += (db * dx0.y) * float(si0[3]);
+                if (ct0 + 1 < NT) {
+                    acc[ct0 + 1][0] += (da * dx1.x) * float(si1[0]);
+                    acc[ct0 + 1][1] += (da * dx1.y) * float(si1[1]);
+                    acc[ct0 + 1][2] += (db * dx1.x) * float(si1[2]);
+                    acc[ct0 + 1][3] += (db * dx1.y) * float(si1[3]);
+                }
+            }
+        }
+        if (step + 1 < 8) __syncthreads();
+    }
+
+    __syncthreads();
+    const bool aligned_vec4 = ((n_out & 3) == 0) && ((reinterpret_cast<uintptr_t>(y) & 15) == 0);
+#pragma unroll
+    for (int ct_blk = 0; ct_blk < NT; ct_blk += 4) {
+#pragma unroll
+        for (int dc = 0; dc < 4; ++dc) {
+            if (ct_blk + dc < NT) {
+                const int lc0 = dc * 8;
+                smem.out[lc0 + 2 * t + 0][wp * 16 + g]     = acc[ct_blk + dc][0];
+                smem.out[lc0 + 2 * t + 1][wp * 16 + g]     = acc[ct_blk + dc][1];
+                smem.out[lc0 + 2 * t + 0][wp * 16 + g + 8] = acc[ct_blk + dc][2];
+                smem.out[lc0 + 2 * t + 1][wp * 16 + g + 8] = acc[ct_blk + dc][3];
+            }
+        }
+        __syncthreads();
+        const int r4 = tid & 31;
+        const int c_grp = tid >> 5;
+        const int gr = blk_row0 + r4 * 4;
+        const int c_base = ct_blk * 8;
+        const int c_end = min(ncols, c_base + 32);
+        if (aligned_vec4 && gr + 3 < n_out) {
+            for (int c = c_base + c_grp; c < c_end; c += 8) {
+                *reinterpret_cast<float4*>(y + (size_t)c * n_out + gr) =
+                    *reinterpret_cast<const float4*>(&smem.out[c - c_base][r4 * 4]);
+            }
+        } else {
+            for (int c = c_base + c_grp; c < c_end; c += 8) {
+                for (int k = 0; k < 4; ++k) {
+                    if (gr + k < n_out) y[(size_t)c * n_out + gr + k] = smem.out[c - c_base][r4 * 4 + k];
+                }
+            }
+        }
+        if (ct_blk + 4 < NT) __syncthreads();
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+static bool native_q80_unmasked_mma_on() {
+    return basalt::core::exp_flag("native_q80_unmasked_mma", 0.0) != 0.0;
+}
+
+static void launch_q80_mma_wide_unmasked(const Q80Block* w, const Q81Block* x, float* y,
+                                         int n_out, int ncols, cudaStream_t s) {
+    const dim3 grid(unsigned((n_out + 127) / 128));
+    const dim3 block(256);
+    const int nt = (ncols + 7) / 8;
+    switch (nt) {
+    case 2: launch_pdl(native_q80_mma_wide_unmasked_kernel<2>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 3: launch_pdl(native_q80_mma_wide_unmasked_kernel<3>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 4: launch_pdl(native_q80_mma_wide_unmasked_kernel<4>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 5: launch_pdl(native_q80_mma_wide_unmasked_kernel<5>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 6: launch_pdl(native_q80_mma_wide_unmasked_kernel<6>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 7: launch_pdl(native_q80_mma_wide_unmasked_kernel<7>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    default: launch_pdl(native_q80_mma_wide_unmasked_kernel<8>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    }
+}
+
 __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
                                                                  int ncols) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
@@ -2804,9 +3054,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             validate_pointer(x_q8_1);
             validate_pointer(y);
             validate_stream(stream);
-            launch_pdl(native_q80_mma_wide_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0,
-                       static_cast<cudaStream_t>(stream), static_cast<const Q80Block*>(weights),
-                       static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+            if (native_q80_unmasked_mma_on() && ((reinterpret_cast<uintptr_t>(weights) & 15) == 0)) {
+                launch_q80_mma_wide_unmasked(static_cast<const Q80Block*>(weights),
+                                             static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols,
+                                             static_cast<cudaStream_t>(stream));
+            } else {
+                launch_pdl(native_q80_mma_wide_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0,
+                           static_cast<cudaStream_t>(stream), static_cast<const Q80Block*>(weights),
+                           static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+            }
             launch_check();
             return;
         }
