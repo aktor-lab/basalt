@@ -3420,6 +3420,236 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
     else if constexpr (TY == 40 && K == 512) launch_down_stream<TY, K, 3>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else launch_down_stream<TY, K, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
+
+// Double-buffered warp-coalesced 128-bit (cp.async.cg) NVFP4 grouped kernels for Qwen4-35B-A3B (2048 x 512)
+// small-window decode (c=1..8). Each warp stages 1,152 B (72 x uint4 = 9 x 128 B cache lines: 1 GU row or
+// 4 consecutive Down rows) into per-warp SMEM with __syncwarp() only (zero __syncthreads(), zero spills,
+// zero stack), overlapping the next tile's DRAM fetch with the current tile's dp4a/LUT work, and matching
+// row_dot_multi<40> / row_dot_sub8<40> bit-for-bit.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void nv_cp_cg16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ int2 nv_lut16_u32(uint32_t q4) {
+    const auto dec4 = [](uint32_t nibs) -> uint32_t {
+        const uint32_t sel = (nibs & 0x0Fu) | ((nibs >> 4) & 0xF0u) | ((nibs >> 8) & 0xF00u) | ((nibs >> 12) & 0xF000u);
+        const uint32_t lo = __byte_perm(0x03020100u, 0x0c080604u, sel);
+        const uint32_t hi = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+        return __byte_perm(lo, hi, 0x3210u | ((sel & 0x8888u) >> 1));
+    };
+    return make_int2((int) dec4(q4 & 0x0F0F0F0Fu), (int) dec4((q4 >> 4) & 0x0F0F0F0Fu));
+}
+__device__ __forceinline__ float nv_apply_ldg(const int2& v0, const int2& v1, float d4,
+                                              const block_q8_1* __restrict__ bq8_1, int iqs) {
+    const block_q8_1* y = bq8_1 + (iqs >> 1);
+    const int a0 = 4 * (iqs & 1);
+    const int* q = reinterpret_cast<const int*>(y->qs);
+    int sumi = 0;
+    sumi = ggml_cuda_dp4a(v0.x, __ldg(q + a0 + 0), sumi);
+    sumi = ggml_cuda_dp4a(v0.y, __ldg(q + a0 + 2), sumi);
+    sumi = ggml_cuda_dp4a(v1.x, __ldg(q + a0 + 1), sumi);
+    sumi = ggml_cuda_dp4a(v1.y, __ldg(q + a0 + 3), sumi);
+    return __low2float(__ldg(&y->ds)) * d4 * (float) sumi;
+}
+__device__ __forceinline__ void nv_gu_row128_nc2(const uint8_t* wr, const block_q8_1* __restrict__ xq,
+                                                 const int32_t* __restrict__ ent_tok, int e0, int e1,
+                                                 int lane, int r, float sc, float* __restrict__ dst) {
+    for (int e = e0; e < e1; e += 2) {
+        if (e + 1 < e1) {
+            const int o0 = __ldg(ent_tok + e) * 64;
+            const int o1 = __ldg(ent_tok + e + 1) * 64;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int k = lane; k < 128; k += 32) {
+                const int kbx = k >> 2, iqs = k & 3;
+                const block_nvfp4* b = (const block_nvfp4*) wr + kbx;
+                const int2 v0 = nv_lut16_u32((uint32_t) get_int_b4(b->qs, 2 * iqs + 0));
+                const int2 v1 = nv_lut16_u32((uint32_t) get_int_b4(b->qs, 2 * iqs + 1));
+                const float d4 = nvfp4_scale_dev(b->d[iqs]);
+                s0 += nv_apply_ldg(v0, v1, d4, xq + o0 + kbx * 2, iqs);
+                s1 += nv_apply_ldg(v0, v1, d4, xq + o1 + kbx * 2, iqs);
+            }
+            s0 = warp_sum(s0);
+            s1 = warp_sum(s1);
+            if (lane < 2) dst[(size_t) (e + lane) * 512 + r] = (lane == 0 ? s0 : s1) * sc;
+        } else {
+            const int o0 = __ldg(ent_tok + e) * 64;
+            float s0 = 0.0f;
+#pragma unroll
+            for (int k = lane; k < 128; k += 32) {
+                const int kbx = k >> 2, iqs = k & 3;
+                const block_nvfp4* b = (const block_nvfp4*) wr + kbx;
+                const int2 v0 = nv_lut16_u32((uint32_t) get_int_b4(b->qs, 2 * iqs + 0));
+                const int2 v1 = nv_lut16_u32((uint32_t) get_int_b4(b->qs, 2 * iqs + 1));
+                const float d4 = nvfp4_scale_dev(b->d[iqs]);
+                s0 += nv_apply_ldg(v0, v1, d4, xq + o0 + kbx * 2, iqs);
+            }
+            s0 = warp_sum(s0);
+            if (lane == 0) dst[(size_t) e * 512 + r] = s0 * sc;
+        }
+    }
+}
+__device__ __forceinline__ void nv_down_row32_nc2(const uint8_t* wr, const block_q8_1* __restrict__ hq,
+                                                  const int32_t* __restrict__ ent_dst, int e0, int e1,
+                                                  int t, int r, float sc, float* __restrict__ out) {
+    const int kbx0 = t >> 2, iqs = t & 3;
+    const block_nvfp4* b0 = (const block_nvfp4*) wr + kbx0;
+    const block_nvfp4* b2 = b0 + 4;
+    const block_nvfp4* b1 = b0 + 2;
+    const block_nvfp4* b3 = b0 + 6;
+    const int2 v00 = nv_lut16_u32((uint32_t) get_int_b4(b0->qs, 2 * iqs + 0));
+    const int2 v01 = nv_lut16_u32((uint32_t) get_int_b4(b0->qs, 2 * iqs + 1));
+    const float d0 = nvfp4_scale_dev(b0->d[iqs]);
+    const int2 v20 = nv_lut16_u32((uint32_t) get_int_b4(b2->qs, 2 * iqs + 0));
+    const int2 v21 = nv_lut16_u32((uint32_t) get_int_b4(b2->qs, 2 * iqs + 1));
+    const float d2 = nvfp4_scale_dev(b2->d[iqs]);
+    const int2 v10 = nv_lut16_u32((uint32_t) get_int_b4(b1->qs, 2 * iqs + 0));
+    const int2 v11 = nv_lut16_u32((uint32_t) get_int_b4(b1->qs, 2 * iqs + 1));
+    const float d1 = nvfp4_scale_dev(b1->d[iqs]);
+    const int2 v30 = nv_lut16_u32((uint32_t) get_int_b4(b3->qs, 2 * iqs + 0));
+    const int2 v31 = nv_lut16_u32((uint32_t) get_int_b4(b3->qs, 2 * iqs + 1));
+    const float d3 = nvfp4_scale_dev(b3->d[iqs]);
+    for (int e = e0; e < e1; e += 2) {
+        const block_q8_1* h0 = hq + (size_t) e * 16;
+        if (e + 1 < e1) {
+            const block_q8_1* h1 = h0 + 16;
+            const float u0_0 = __fadd_rn(__fadd_rn(0.0f, nv_apply_ldg(v00, v01, d0, h0 + kbx0 * 2, iqs)),
+                                         __fadd_rn(0.0f, nv_apply_ldg(v20, v21, d2, h0 + (kbx0 + 4) * 2, iqs)));
+            const float u1_0 = __fadd_rn(__fadd_rn(0.0f, nv_apply_ldg(v10, v11, d1, h0 + (kbx0 + 2) * 2, iqs)),
+                                         __fadd_rn(0.0f, nv_apply_ldg(v30, v31, d3, h0 + (kbx0 + 6) * 2, iqs)));
+            float s0 = __fadd_rn(u0_0, u1_0);
+            const float u0_1 = __fadd_rn(__fadd_rn(0.0f, nv_apply_ldg(v00, v01, d0, h1 + kbx0 * 2, iqs)),
+                                         __fadd_rn(0.0f, nv_apply_ldg(v20, v21, d2, h1 + (kbx0 + 4) * 2, iqs)));
+            const float u1_1 = __fadd_rn(__fadd_rn(0.0f, nv_apply_ldg(v10, v11, d1, h1 + (kbx0 + 2) * 2, iqs)),
+                                         __fadd_rn(0.0f, nv_apply_ldg(v30, v31, d3, h1 + (kbx0 + 6) * 2, iqs)));
+            float s1 = __fadd_rn(u0_1, u1_1);
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+            }
+            if (t < 2) out[(size_t) __ldg(ent_dst + e + t) * 2048 + r] = (t == 0 ? s0 : s1) * sc;
+        } else {
+            const float u0 = __fadd_rn(__fadd_rn(0.0f, nv_apply_ldg(v00, v01, d0, h0 + kbx0 * 2, iqs)),
+                                       __fadd_rn(0.0f, nv_apply_ldg(v20, v21, d2, h0 + (kbx0 + 4) * 2, iqs)));
+            const float u1 = __fadd_rn(__fadd_rn(0.0f, nv_apply_ldg(v10, v11, d1, h0 + (kbx0 + 2) * 2, iqs)),
+                                       __fadd_rn(0.0f, nv_apply_ldg(v30, v31, d3, h0 + (kbx0 + 6) * 2, iqs)));
+            float s0 = __fadd_rn(u0, u1);
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+            if (t == 0) out[(size_t) __ldg(ent_dst + e) * 2048 + r] = s0 * sc;
+        }
+    }
+}
+#endif
+
+__global__ void __launch_bounds__(128, 6) native_gu_warp_db_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                   const int32_t* __restrict__ grp_start,
+                                                                   const int32_t* __restrict__ n_groups,
+                                                                   const int32_t* __restrict__ ent_tok,
+                                                                   const block_q8_1* __restrict__ xq,
+                                                                   NativeExpertLayout L,
+                                                                   float* __restrict__ gate,
+                                                                   float* __restrict__ up) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kGuRow = 1152;   // 32 * 36 B = 72 x uint4
+    __shared__ __align__(16) uint4 s_row[4][2][72];
+    const int ng = *n_groups;
+    if (ng <= (int) gridDim.y) pdl_launch_dependents();
+    if (blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * 2;
+    if (row0 >= 1024) return;
+    const bool is_up = row0 >= 512;
+    const int r0 = is_up ? row0 - 512 : row0;
+    float* dst = is_up ? up : gate;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r0 * kGuRow;
+    const auto issue = [&](const uint8_t* base, int j, int slot) {
+        const uint4* src = reinterpret_cast<const uint4*>(base + (size_t) j * kGuRow);
+        uint4* sw = s_row[warp][slot];
+        nv_cp_cg16(sw + lane, src + lane);
+        nv_cp_cg16(sw + lane + 32, src + lane + 32);
+        if (lane < 8) nv_cp_cg16(sw + lane + 64, src + lane + 64);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* base = (const uint8_t*) grp_ptr[g] + w_off;
+        const float sc = expert_out_scale<40>(grp_ptr[g], L, is_up ? 1 : 0);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        issue(base, 0, 0);
+        issue(base, 1, 1);
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        __syncwarp();
+        nv_gu_row128_nc2(reinterpret_cast<const uint8_t*>(s_row[warp][0]), xq, ent_tok, e0, e1, lane, r0 + 0, sc, dst);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncwarp();
+        nv_gu_row128_nc2(reinterpret_cast<const uint8_t*>(s_row[warp][1]), xq, ent_tok, e0, e1, lane, r0 + 1, sc, dst);
+        __syncwarp();
+    }
+#else
+    (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_tok; (void) xq; (void) L; (void) gate; (void) up;
+    __trap();
+#endif
+}
+
+template<bool DEP>
+__global__ void __launch_bounds__(256, 3) native_down_warp_db_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                     const int32_t* __restrict__ grp_start,
+                                                                     const int32_t* __restrict__ n_groups,
+                                                                     const int32_t* __restrict__ ent_dst,
+                                                                     const block_q8_1* __restrict__ hq,
+                                                                     NativeExpertLayout L,
+                                                                     float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kDRow = 288;   // 8 * 36 B; 4 rows = 1152 B = 72 x uint4
+    __shared__ __align__(16) uint4 s_rows[8][2][72];
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub = lane >> 3, t = lane & 7;
+    const int r0 = (blockIdx.x * 8 + warp) * 16;
+    if (r0 >= 2048) return;
+    const size_t w_off = L.down_off + (size_t) r0 * kDRow;
+    const auto issue = [&](const uint8_t* base, int j, int slot) {
+        const uint4* src = reinterpret_cast<const uint4*>(base + (size_t) (j * 4) * kDRow);
+        uint4* sw = s_rows[warp][slot];
+        nv_cp_cg16(sw + lane, src + lane);
+        nv_cp_cg16(sw + lane + 32, src + lane + 32);
+        if (lane < 8) nv_cp_cg16(sw + lane + 64, src + lane + 64);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    if constexpr (DEP) {
+        // Stage the first 4 rows directly into SMEM before waiting on SwiGLU+q8_1.
+        const uint8_t* base0 = (const uint8_t*) grp_ptr[blockIdx.y] + w_off;
+        issue(base0, 0, 0);
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* base = (const uint8_t*) grp_ptr[g] + w_off;
+        const float sc = expert_out_scale<40>(grp_ptr[g], L, 2);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (!DEP || g != (int) blockIdx.y) issue(base, 0, 0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j + 1 < 4) {
+                issue(base, j + 1, (j + 1) & 1);
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncwarp();
+            const uint8_t* wr = reinterpret_cast<const uint8_t*>(s_rows[warp][j & 1]) + sub * kDRow;
+            nv_down_row32_nc2(wr, hq, ent_dst, e0, e1, t, r0 + j * 4 + sub, sc, out);
+            __syncwarp();
+        }
+    }
+#else
+    (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) hq; (void) L; (void) out;
+    __trap();
+#endif
+}
 }  // namespace
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
@@ -3738,6 +3968,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                (L.n_embd == 2304 || L.n_embd == 2048) && L.n_ff % 16 == 0) {
         if (L.n_embd == 2304) launch_gu_stream<40, 2304, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         else launch_gu_stream<40, 2048, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && L.n_embd == 2048 && L.n_ff == 512 &&
+               cap_entries < kStreamWide) {
+        const int64_t gy_db = (grid_groups > 0 && grid_groups <= cap_groups) ? grid_groups : cap_groups;
+        native_gu_warp_db_kernel<<<dim3(128, (unsigned) gy_db), 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46, 2304>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
@@ -3803,6 +4038,12 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         (L.n_ff == 1152 || (L.n_ff == 512 && cap_entries >= a3b_down_stream_min)) && L.n_embd % 32 == 0) {
         if (L.n_ff == 1152) down_stream<40, 1152>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else down_stream<40, 512>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    } else if (!v1 && !g_old_kernels && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512 &&
+               cap_entries < a3b_down_stream_min) {
+        const int64_t gy_db = (grid_groups > 0 && grid_groups <= cap_groups) ? grid_groups : cap_groups;
+        const dim3 gdb(16, (unsigned) gy_db);
+        if (chain) launch_dependent(native_down_warp_db_kernel<true>, gdb, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_warp_db_kernel<false><<<gdb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46, 1152>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
