@@ -2528,7 +2528,9 @@ bool try_launch_mtile(const void* w, const void* x, float* y, int n_in, int n_ou
     if (!is_one && !is_tile) return false;
     const int ntiles = (n_out + 15) / 16;
     if constexpr (TYPE == 14) {
-        if (dense_tc_mtile_smem_x_mode() != 0 && !is_one && ntiles >= 256 && n_in >= 1024 && ncols >= 32) {
+        const int smem_x_mode = dense_tc_mtile_smem_x_mode();
+        const int min_c = (smem_x_mode == 3) ? 33 : 32;
+        if (smem_x_mode != 0 && !is_one && ntiles >= 256 && n_in >= 1024 && ncols >= min_c) {
             const PairMat m0{(const uint8_t*) w, y, 14, n_out};
             launch_q6k_n32_2cta<false>(m0, m0, x, n_in, ncols, s);
             return true;
@@ -2552,7 +2554,8 @@ bool try_launch_pair_mtile(int t0, const void* w0, float* y0, int n_out0, int t1
     const int smem_x_mode = dense_tc_mtile_smem_x_mode();
     if (t0 == 14 && t1 == 14 && smem_x_mode != 0 && n_in >= 1024 && ncols >= 32) {
         const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
-        if (smem_x_mode == 2) launch_q6k_n32_2cta<true>(m0, m1, x_q8_1, n_in, ncols, s);
+        const bool use_2cta = (smem_x_mode == 2) || (smem_x_mode == 3 && (ncols & 63) == 0);
+        if (use_2cta) launch_q6k_n32_2cta<true>(m0, m1, x_q8_1, n_in, ncols, s);
         else launch_q6k_m8_n32_eo<true>(m0, m1, x_q8_1, n_in, ncols, s);
         return true;
     }

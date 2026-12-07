@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <random>
 #include <string>
 #include <vector>
@@ -313,15 +314,20 @@ bool mtile_parity(const Case& c, cudaStream_t s) {
     long long bits = 0;
     for (int mode : {1, 16, 32, 64}) {
         basalt::core::diagnostics().exp["dense_tc_mtile_2cta"] = (double) mode;
-        for (int M : {16, 24, 32, 48, 64}) {
-            cudaMemsetAsync(ycand, 0xff, (std::size_t) M * c.n_out * 4, s);
-            basalt::kernels::dense_tc(c.type, dw, xq, ycand, c.n_in, c.n_out, M, s);
-            if (!ck(cudaStreamSynchronize(s), "mtile cand")) return false;
-            cudaMemcpy(hcand.data(), ycand, (std::size_t) M * c.n_out * 4, cudaMemcpyDeviceToHost);
-            for (std::size_t i = 0; i < (std::size_t) M * c.n_out; ++i)
-                if (std::memcmp(&hcand[i], &href[i], 4) != 0) ++bits;
+        for (int smem_x : (c.type == 14 && mode == 1 ? std::initializer_list<int>{0, 1, 2, 3}
+                                                     : std::initializer_list<int>{0})) {
+            basalt::core::diagnostics().exp["dense_tc_mtile_smem_x"] = (double) smem_x;
+            for (int M : {16, 24, 32, 48, 64}) {
+                cudaMemsetAsync(ycand, 0xff, (std::size_t) M * c.n_out * 4, s);
+                basalt::kernels::dense_tc(c.type, dw, xq, ycand, c.n_in, c.n_out, M, s);
+                if (!ck(cudaStreamSynchronize(s), "mtile cand")) return false;
+                cudaMemcpy(hcand.data(), ycand, (std::size_t) M * c.n_out * 4, cudaMemcpyDeviceToHost);
+                for (std::size_t i = 0; i < (std::size_t) M * c.n_out; ++i)
+                    if (std::memcmp(&hcand[i], &href[i], 4) != 0) ++bits;
+            }
         }
     }
+    basalt::core::diagnostics().exp.erase("dense_tc_mtile_smem_x");
     basalt::core::diagnostics().exp.erase("dense_tc_mtile_2cta");
     const bool ok = bits == 0;
     std::printf("mtile %-12s %5d x %5d  M=16..64 bitwise vs ref: %s (%lld diff)  %s\n", c.name, c.n_in, c.n_out,
@@ -361,19 +367,24 @@ bool mtile_pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     long long bits = 0;
     for (int mode : {1, 16, 32, 64}) {
         basalt::core::diagnostics().exp["dense_tc_mtile_2cta"] = (double) mode;
-        for (int M : {16, 24, 32, 48, 64}) {
-            cudaMemsetAsync(ya, 0xff, (std::size_t) M * a.n_out * 4, s);
-            cudaMemsetAsync(yb, 0xff, (std::size_t) M * b.n_out * 4, s);
-            basalt::kernels::dense_tc_pair(a.type, dwa, ya, a.n_out, b.type, dwb, yb, b.n_out, xq, a.n_in, M, s);
-            if (!ck(cudaStreamSynchronize(s), "mtile pair cand")) return false;
-            cudaMemcpy(hca.data(), ya, (std::size_t) M * a.n_out * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(hcb.data(), yb, (std::size_t) M * b.n_out * 4, cudaMemcpyDeviceToHost);
-            for (std::size_t i = 0; i < (std::size_t) M * a.n_out; ++i)
-                if (std::memcmp(&hca[i], &hra[i], 4) != 0) ++bits;
-            for (std::size_t i = 0; i < (std::size_t) M * b.n_out; ++i)
-                if (std::memcmp(&hcb[i], &hrb[i], 4) != 0) ++bits;
+        for (int smem_x : (a.type == 14 && b.type == 14 && mode == 1 ? std::initializer_list<int>{0, 1, 2, 3}
+                                                                      : std::initializer_list<int>{0})) {
+            basalt::core::diagnostics().exp["dense_tc_mtile_smem_x"] = (double) smem_x;
+            for (int M : {16, 24, 32, 48, 64}) {
+                cudaMemsetAsync(ya, 0xff, (std::size_t) M * a.n_out * 4, s);
+                cudaMemsetAsync(yb, 0xff, (std::size_t) M * b.n_out * 4, s);
+                basalt::kernels::dense_tc_pair(a.type, dwa, ya, a.n_out, b.type, dwb, yb, b.n_out, xq, a.n_in, M, s);
+                if (!ck(cudaStreamSynchronize(s), "mtile pair cand")) return false;
+                cudaMemcpy(hca.data(), ya, (std::size_t) M * a.n_out * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hcb.data(), yb, (std::size_t) M * b.n_out * 4, cudaMemcpyDeviceToHost);
+                for (std::size_t i = 0; i < (std::size_t) M * a.n_out; ++i)
+                    if (std::memcmp(&hca[i], &hra[i], 4) != 0) ++bits;
+                for (std::size_t i = 0; i < (std::size_t) M * b.n_out; ++i)
+                    if (std::memcmp(&hcb[i], &hrb[i], 4) != 0) ++bits;
+            }
         }
     }
+    basalt::core::diagnostics().exp.erase("dense_tc_mtile_smem_x");
     basalt::core::diagnostics().exp.erase("dense_tc_mtile_2cta");
     const bool ok = bits == 0;
     std::printf("mtile pair %-10s + %-10s  M=16..64 bitwise vs ref: %s (%lld diff)  %s\n", a.name, b.name,
