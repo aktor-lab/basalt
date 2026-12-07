@@ -32,6 +32,12 @@ int model(Context& context) {
                     basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
                     return 1;
                 }
+                if (o.gdn_state_fp16s) {
+                    if (shape_of(g) != kA3bShape || g.dense() || g.n_gdn_layers() != 30)
+                        return fatal_start_error("gdn_state_dtype=fp16_scaled requires the 30-GDN-layer Qwen4 A3B geometry");
+                    g.gdn_state_fp16s = true;
+                    basalt::log::info("basalt generate", "gdn_state_dtype=fp16_scaled (per-32-element E8M0-scaled FP16, FP32 register accumulation)");
+                }
                 select_shape(g);
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");

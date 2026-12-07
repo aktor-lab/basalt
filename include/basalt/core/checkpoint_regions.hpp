@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace basalt::core {
@@ -39,6 +40,13 @@ using RestoreSegment = Segment<const uint8_t>;
 /// Each card after the second is one `LaterCard`, on its own device, and its bytes follow `peer_regions`.
 struct RunningState {
     std::vector<uint8_t> head;
+    uint32_t head_format = 0;   // optional version word at the start of head
+    bool accepts_head(const uint8_t* saved) const {
+        if (head_format == 0) return true;
+        uint32_t version;
+        std::memcpy(&version, saved, sizeof version);
+        return version == head_format;
+    }
     std::vector<DeviceRegion> regions;
     void* stream = nullptr;
     std::vector<DeviceRegion> peer_regions;

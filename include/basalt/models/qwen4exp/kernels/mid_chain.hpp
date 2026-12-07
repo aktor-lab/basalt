@@ -33,6 +33,8 @@ constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
 void mid_chain_init();
+/// Host-side argument validation for mid_chain (row count, projection types, alignment, geometry, FP16-scaled contract).
+bool mid_chain_args_ok(const MidChainArgs& a);
 /// The current device and these arguments run the kernel (device, row count, projection types, alignment).
 bool mid_chain_supported(const MidChainArgs& a);
 // the pair ring's slot count for a type triple (always even)

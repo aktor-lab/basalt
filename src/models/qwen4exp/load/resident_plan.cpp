@@ -25,6 +25,8 @@ int resident_plan(Context& context) {
     auto& drive = *context.drive;
     auto& d_res = *context.d_res;
 
+    // Slot sizing has already charged the compact state to VRAM. Checkpoint sizing below
+    // charges its matching on-host representation before the expert tier is planned.
     if (g.dense()) {
         // No experts: no RAM copy, pool of expert workers, loans or peers.  What the later stages read is set to its empty value.
         auto no_share = []() {};

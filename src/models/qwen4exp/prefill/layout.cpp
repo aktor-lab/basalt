@@ -84,10 +84,11 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
 // the conv input, which the recurrence reuses as its scratch
 uint64_t gdn_qkv_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 4, gdn_work_bytes((int64_t) T, (int) HV)); }
-uint64_t gdn_set_bytes(size_t T) {
+uint64_t gdn_set_bytes(size_t T, size_t bridge_values) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint8_t>(gdn_qkv_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+    if (bridge_values) a.take<float>(bridge_values, ok);
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
@@ -290,12 +291,13 @@ bool Prefill::carve(size_t T, void* alloc) {
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const size_t bridge_values = g.gdn_state_fp16s ? core::GdnStateLayout(g).matrix_values : 0;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
+        const uint64_t region = std::max({gdn_set_bytes(T, bridge_values), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s),
                                           moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
@@ -315,6 +317,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
+        m.gdn_bridge = bridge_values ? a.take<float>(bridge_values, ok) : nullptr;
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
@@ -422,7 +425,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    const size_t bridge_values = g.gdn_state_fp16s ? core::GdnStateLayout(g).matrix_values : 0;
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, bridge_values), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T)}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }

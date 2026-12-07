@@ -53,11 +53,16 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int s = 0; s < S; ++s)
+    for (int s = 0; s < S; ++s) {
+        if (g.gdn_state_fp16s && lens != nullptr && lens[s] > kVerifySegMaxT) {
+            err = "FP16-scaled GDN state does not support a verify segment longer than " + std::to_string(kVerifySegMaxT);
+            return false;
+        }
         if (pos0[s] < 0 || pos0[s] + (lens != nullptr ? lens[s] : 1) > slots_[(size_t) slots[s]]->max_cells) {
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    }
     refresh_ar();
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)
     if (graph_room && (exec_bm_[bkey(R)] == nullptr || commit_bm_[R] == nullptr) && !graph_room(kBatchGraphBytes, err)) {
@@ -70,8 +75,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_words = GdnStateLayout(g).layer_words();
     const bool do_ple = ss_->ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
@@ -102,7 +106,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             }
             h_qseg_[t] = QsaSeg{slots[sg], r0, n, 0};
             SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
-            e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_floats * sizeof(float));
+            e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_words * sizeof(float));
             e.row0 = r0; e.j = j; e.n = n; e.n_keep = n; e.slot = slots[sg]; e.pos = (int32_t) pos;
             e.tree_parent = nullptr;   // a chain, not a tree
             last_rows_[t] = slots[sg];

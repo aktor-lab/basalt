@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/fused_gdn.cu - see include/basalt/models/qwen4exp/kernels/fused_gdn.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
+#include "basalt/kernels/gdn_state.cuh"
 
 #include <cuda_runtime.h>
 
@@ -14,7 +15,8 @@ constexpr int S = 128;          // state size (rows = cols = 128)
 constexpr int RG = 4;           // row groups
 constexpr int RPG = S / RG;     // 32 rows per thread
 
-__global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
+template<bool FP16S>
+__device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, const float* __restrict__ q,
                                                                const float* __restrict__ k, const float* __restrict__ v,
                                                                const float* __restrict__ gate,
                                                                const float* __restrict__ beta,
@@ -33,8 +35,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+    if constexpr (FP16S) {
+        gdn_dev::state_load_fp16s(state, h_v, rg, head, col, s);
+    } else {
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    }
     __syncthreads();
     const float g = __expf(gate[head]);
     float kv = 0.0f;
@@ -49,8 +55,9 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     for (int r = 0; r < RPG; ++r) {
         s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
         o = fmaf(s[r], sq[rg * RPG + r], o);
-        base[r * row_stride] = s[r];
+        if constexpr (!FP16S) base[r * row_stride] = s[r];
     }
+    if constexpr (FP16S) gdn_dev::state_store_fp16s(state, h_v, rg, head, col, s);
     __syncthreads();                      // every thread has read red[] for kv_col
     red[rg][col] = o;
     __syncthreads();
@@ -69,6 +76,20 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
         const float zz = z[head * S + col];
         y[head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
     }
+}
+
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* state, const float* q, const float* k,
+                                                               const float* v, const float* gate, const float* beta,
+                                                               const float* z, const float* gamma, float eps,
+                                                               float* y, int h_k, int h_v) {
+    gdn_step_norm_body<false>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
+}
+
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_fp16s_kernel(float* state, const float* q, const float* k,
+                                                                     const float* v, const float* gate, const float* beta,
+                                                                     const float* z, const float* gamma, float eps,
+                                                                     float* y, int h_k, int h_v) {
+    gdn_step_norm_body<true>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
 }
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
@@ -150,13 +171,13 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
                          const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                         void* stream) {
+                         void* stream, bool state_fp16s) {
     if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k) {
         basalt::log::error("basalt", "fused_gdn_step_norm: invalid arguments");
         std::exit(1);
     }
-    gdn_step_norm_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta, z,
-                                                                                   gamma, eps, y, h_k, h_v);
+    const auto kernel = state_fp16s ? gdn_step_norm_fp16s_kernel : gdn_step_norm_kernel;
+    kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gdn_step_norm: %s", cudaGetErrorString(e));

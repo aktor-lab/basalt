@@ -109,11 +109,16 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     const auto key = geometry_key(g);
     for (size_t i = 0; i < key.size(); ++i)
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
-    size_t recurrence = 0, convolution = 0;
-    if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
-        !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
+    size_t recurrence = 0, scales = 0, convolution = 0;
+    const uint64_t mat_elem_bytes = g.gdn_state_fp16s ? sizeof(uint16_t) : sizeof(float);
+    if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size,
+                              mat_elem_bytes}) ||
+        (g.gdn_state_fp16s &&
+         (!product(scales, {GdnStateLayout::kRowGroups, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
+          !add(recurrence, scales))) ||
+        !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1), sizeof(float)}) ||
         !add(recurrence, convolution) ||
-        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
+        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence}) ||
         !product(z.ple, {(uint64_t) basalt::kernels::NG_HIST, (uint64_t) basalt::kernels::ple_hc_dim(), sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (basalt::kernels::qsa_real_shapes().idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
@@ -142,6 +147,8 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
 
 bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const SessionState& ss,
                                       const ModelGeometry& g, std::string& error) {
+    if (c.state_format != GdnStateLayout(g).checkpoint_format())
+        return fail(error, "incompatible GDN state format or rounding epoch");
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
@@ -190,6 +197,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
                                   const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    c.state_format = GdnStateLayout(g).checkpoint_format();
     size_parts(c, ss, z);
     return checkpoint_copy_out(state_segments<uint8_t>(c, ss, z), nullptr, error);
 }
@@ -198,6 +206,7 @@ bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, Convers
                                            const SessionState& ss, const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    c.state_format = GdnStateLayout(g).checkpoint_format();
     size_parts(c, ss, z);
     return deferral.save(state_segments<uint8_t>(c, ss, z), nullptr, c.state_a.data(), error);
 }
@@ -211,6 +220,7 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const Sessio
     const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and its QSA ones
     const size_t n_qsa = (size_t) g.n_qsa_layers();
     if (layer_lo < 0 || layer_hi > g.n_layers || layer_lo >= layer_hi || c.state_a.size() != z.gdn ||
+        c.state_format != GdnStateLayout(g).checkpoint_format() ||
         c.state_c.size() != n_qsa * z.tail || c.state_d.size() != n_qsa * z.dead || c.state_e.size() != n_qsa * z.block_pos ||
         g0 < part.gdn_ord0 || g1 > part.gdn_ord0 + part.gdn_alloc || q0 < part.qsa_ord0 ||
         q1 > part.qsa_ord0 + part.qsa_alloc || (q1 > q0 && !part.qsa_states))

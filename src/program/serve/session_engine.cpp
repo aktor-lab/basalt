@@ -68,6 +68,8 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+            if (const auto format = model_.desc().running_state_format; format != 0)
+                text += " running state " + std::to_string(format);
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
@@ -547,6 +549,7 @@ public:
         basalt::core::RunningState rs;
         if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
         if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
+        if (!rs.accepts_head(from.data())) return {basalt::model::Status::Error, "a checkpoint has an incompatible running state format"};
         std::string e;
         const uint8_t* at = from.data() + rs.head.size();
         if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
@@ -1207,7 +1210,8 @@ bool SessionRuntime::swap_in(int b) {
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
-    if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
+    if (r.ok() && (rs.bytes() != sl.swap_state.size() || !rs.accepts_head(sl.swap_state.data())))
+        r = {basalt::model::Status::Error, "incompatible parked running state"};
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (!r.ok()) {

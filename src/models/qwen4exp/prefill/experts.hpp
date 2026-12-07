@@ -41,7 +41,6 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::LE)& LE = chunk.LE;
     decltype(Chunk::remote_device)& remote_device = chunk.remote_device;
     decltype(Chunk::s)& s = chunk.s;
-    decltype(Chunk::gdn_floats)& gdn_floats = chunk.gdn_floats;
     decltype(Chunk::prev)& prev = chunk.prev;
     decltype(Chunk::rows_in_place)& rows_in_place = chunk.rows_in_place;
     decltype(Chunk::first_stage)& first_stage = chunk.first_stage;
@@ -146,7 +145,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::LE)& LE = experts.LE;
     decltype(Experts::remote_device)& remote_device = experts.remote_device;
     decltype(Experts::s)& s = experts.s;
-    decltype(Experts::gdn_floats)& gdn_floats = experts.gdn_floats;
     decltype(Experts::prev)& prev = experts.prev;
     decltype(Experts::rows_in_place)& rows_in_place = experts.rows_in_place;
     decltype(Experts::first_stage)& first_stage = experts.first_stage;

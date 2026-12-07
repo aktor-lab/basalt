@@ -150,7 +150,18 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            const std::string name = kv.substr(0, eq);
+            if (name == "gdn_state_dtype") {
+                const std::string value = kv.substr(eq + 1);
+                if (value != "fp32" && value != "fp16_scaled") {
+                    basalt::log::error("basalt generate", "--exp gdn_state_dtype must be fp32 or fp16_scaled");
+                    code = 2;
+                    return true;
+                }
+                o.gdn_state_fp16s = value == "fp16_scaled";
+            } else {
+                basalt::core::diagnostics().exp[name] = std::atof(kv.c_str() + eq + 1);
+            }
         }
     }
     else return false;
@@ -169,6 +180,13 @@ std::optional<int> finish_flags(Options& o) {
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
+    }
+    if (o.gdn_state_fp16s) {
+        if (o.deterministic_parity || o.diag_fixed_experts || !o.spec_oracle.empty()) {
+            basalt::log::error("basalt generate", "FP16-scaled GDN state is incompatible with exact parity modes");
+            return 2;
+        }
+        o.lossy.push_back({"gdn_state_dtype=fp16_scaled", "GDN recurrent state stored as E8M0-scaled FP16 (FP32 register accumulation)"});
     }
     char effect[128];
     if (o.relaxed_drafting > 0.0f) {

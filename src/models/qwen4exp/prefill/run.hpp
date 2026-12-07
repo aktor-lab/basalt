@@ -50,8 +50,6 @@ struct Prefill::Run {
     // the card the ring's other-card copies come from (--peer-exclusive's peer, or set_ring_remote's card)
     const int remote_device = m.ring_peer ? m.ring_peer->device() : m.remote_dev;
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
     // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
     const bool rows_in_place = owner.rows_in_place_;
@@ -103,7 +101,6 @@ struct Prefill::Run::Chunk {
     decltype(Run::LE)& LE = run.LE;
     decltype(Run::remote_device)& remote_device = run.remote_device;
     decltype(Run::s)& s = run.s;
-    decltype(Run::gdn_floats)& gdn_floats = run.gdn_floats;
     decltype(Run::prev)& prev = run.prev;
     decltype(Run::rows_in_place)& rows_in_place = run.rows_in_place;
     decltype(Run::first_stage)& first_stage = run.first_stage;

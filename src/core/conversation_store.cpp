@@ -173,6 +173,7 @@ uint64_t content_key(const std::vector<Section>& table, const std::vector<uint64
     for (const Section& s : table) {
         const uint64_t shape[3] = {s.kind, s.index, s.bytes};
         h = conversation_store_hash(shape, sizeof shape, h);
+        if (s.kind == kGdn && s.meta[0] != 0) h = conversation_store_hash(s.meta, sizeof s.meta[0], h);
     }
     h = conversation_store_hash(hashes.data(), hashes.size() * 8, h);
     return conversation_store_hash(&h, sizeof h, prefix_key);
@@ -216,8 +217,10 @@ void add_state(Srcs& v, const ConversationCheckpoint& c, uint32_t index) {
     const CheckpointBytes* f[5] = {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e};
     for (int k = 0; k < 5; ++k) {
         const CheckpointBytes* b = f[k];
-        add(v, kGdn + k, index, b->size(), [b](uint64_t o, uint8_t* d, uint64_t n) { std::memcpy(d, b->data() + o, n); },
-            [b](uint64_t o, uint64_t) -> const uint8_t* { return b->data() + o; });
+        Section& section = add(v, kGdn + k, index, b->size(),
+                               [b](uint64_t o, uint8_t* d, uint64_t n) { std::memcpy(d, b->data() + o, n); },
+                               [b](uint64_t o, uint64_t) -> const uint8_t* { return b->data() + o; });
+        if (k == 0) section.meta[0] = c.state_format;
     }
 }
 
@@ -824,6 +827,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (P != n_ids && cut.live < 0) { error = "conversation store: no state at the match"; return false; }
         const ConversationCheckpoint& state = cut.live < 0 ? src.live : src.checkpoints[(size_t) cut.live];
         auto copy_state = [&](const ConversationCheckpoint& from, ConversationCheckpoint& to) {
+            to.state_format = from.state_format;
             to.state_a = from.state_a; to.state_b = from.state_b; to.state_c = from.state_c; to.state_d = from.state_d; to.state_e = from.state_e;
         };
         copy_state(state, img.live);
@@ -970,6 +974,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             const uint8_t bit = (uint8_t) (1u << (s.kind - kGdn));
             if (seen & bit) return false;
             seen |= bit;
+            if (s.kind == kGdn) c.state_format = (uint32_t) s.meta[0];
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(d.data() + o, p, n); }});
@@ -1143,6 +1148,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         at.imgs = img.live.imgs;
         at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
         at.state_e = img.live.state_e;
+        at.state_format = img.live.state_format;
         img.checkpoints.push_back(std::move(at));
     }
     out = std::move(img);

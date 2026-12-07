@@ -12,6 +12,7 @@
 #undef div_approx_ftz
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/gdn_state.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -92,8 +93,8 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
 }
 
 // TM: the window's rows, or (TM > RXT) their bound, the rows then read from p.T
-template <int TM, int FQ, int FZ, int FO, bool ST>
-__global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
+template <int TM, int FQ, int FZ, int FO, bool ST, bool FP16S>
+__device__ __forceinline__ void k_mid_impl(const MP& p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int T = TM <= RXT ? TM : p.T;
 #define STP(cond, pt) do { if constexpr (ST) { if (cond) stamp_at(p, b, pt); } } while (0)
@@ -140,8 +141,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     if (rec_role && tid == 96) {
         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
         const float* st0 = p.rec.state;
-        const float* hist = st0 + (size_t) S * R_HV * S;
-        pf_l2(st0 + (size_t) head * S * S, (size_t) S * S * 4);
+        const float* hist = st0 + gdn_dev::state_data_words<FP16S>(R_HV);
+        if constexpr (FP16S) pf_l2(reinterpret_cast<const uint16_t*>(st0) + (size_t) head * S * S, (size_t) S * S * 2);
+        else pf_l2(st0 + (size_t) head * S * S, (size_t) S * S * 4);
         pf_l2(hist + (size_t) qh * S * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (qk + qh * S) * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (2 * qk + head * S) * 3, (size_t) S * 3 * 4);
@@ -231,7 +233,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const int cq = qh * S + ltid, ck = qk + qh * S + ltid, cv = 2 * qk + head * S + col;
         float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
         {
-            const float* hist = a.state + (size_t) S * a.h_v * S;
+            const float* hist = a.state + gdn_dev::state_data_words<FP16S>(a.h_v);
 #pragma unroll
             for (int j = 0; j < 4; ++j) { wq[j] = __ldg(a.conv_w + cq * 4 + j); wk[j] = __ldg(a.conv_w + ck * 4 + j); wv[j] = __ldg(a.conv_w + cv * 4 + j); }
 #pragma unroll
@@ -254,7 +256,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             zz[t] = 0.0f;
         }
         // the state tile: after the hop and the qkv loads (an in-flight 64 KB copy delays this SM's loads and polls)
-        if (tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
+        if (tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * (FP16S ? 2 : 4)); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
         float yq[TM], yk[TM], yv[TM];   // yv: rank's value columns (rg 1), held for the second half's staging
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
@@ -289,7 +291,13 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         MW(&P.rbar, PB_REC);   // the state tile (tensor copy issued above)
         STP(tid == 0, ST_R_STATE);
         float sreg[RPG];
-        {
+        if constexpr (FP16S) {
+            const __half* stile = reinterpret_cast<const __half*>(sm);
+            const uint8_t se = __ldg(gdn_dev::scale_ptr(a.state, R_HV) + ((size_t) rg * R_HV + head) * S + col);
+            const float sc = gdn_dev::e8m0_to_scale(se);
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sreg[r] = __half2float(stile[(rg * RPG + r) * S + col]) * sc;
+        } else {
             const float* stile = reinterpret_cast<const float*>(sm);
 #pragma unroll
             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
@@ -513,6 +521,18 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 #endif
 }
 
+template <int TM, int FQ, int FZ, int FO, bool ST>
+__global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
+    k_mid_impl<TM, FQ, FZ, FO, ST, false>(p);
+}
+
+#ifdef MID_VARIANT
+template <int TM, int FQ, int FZ, int FO>
+__global__ void __launch_bounds__(CT, 1) k_mid_fp16s(const __grid_constant__ MP p) {
+    k_mid_impl<TM, FQ, FZ, FO, false, true>(p);
+}
+#endif
+
 }  // namespace mkc
 
 #ifdef MID_VARIANT   // another width's build: its entry points carry the suffix, the default build dispatches to them
@@ -524,6 +544,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 namespace basalt::kernels {
 #ifndef MID_VARIANT
 void mid_chain_init_a3b();
+bool mid_chain_args_ok_a3b(const MidChainArgs& a);
 bool mid_chain_supported_a3b(const MidChainArgs& a);
 void mid_chain_a3b(const MidChainArgs& a, void* stream);
 #endif
@@ -582,6 +603,23 @@ MFn mid_pick(int T, int q, int z, int o, bool st = false) {
         default: return st ? mid_pick_st<XT>(q, z, o) : mid_pick_t<XT>(q, z, o);
     }
 }
+#ifdef MID_VARIANT
+bool types_ok_fp16s(const MidChainArgs& a) {
+    return (a.type_q == 14 && a.type_z == 14 && a.type_o == 14) ||
+           (a.type_q == 23 && a.type_z == 21 && a.type_o == 12);
+}
+bool fp16s_uses_xt(const MidChainArgs& a) {
+    return a.rec.state_fp16s && a.T > 1;
+}
+MFn mid_pick_fp16s(int T, int q, int z, int o) {
+    if (T == 1) {
+        if (q == 14 && z == 14 && o == 14) return k_mid_fp16s<1, 14, 14, 14>;
+        return k_mid_fp16s<1, 23, 21, 12>;
+    }
+    if (q == 14 && z == 14 && o == 14) return k_mid_fp16s<XT, 14, 14, 14>;
+    return k_mid_fp16s<XT, 23, 21, 12>;
+}
+#endif
 }  // namespace
 
 void MID_FN(mid_chain_init)() {
@@ -614,6 +652,10 @@ void MID_FN(mid_chain_init)() {
 #define X(a, b, c) if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         MID_TRIPLES
 #undef X
+#ifdef MID_VARIANT
+        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick_fp16s(t, 14, 14, 14), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick_fp16s(t, 23, 21, 12), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+#endif
     }
     cudaDeviceSynchronize();
     d.ok = ok && cudaGetLastError() == cudaSuccess;
@@ -627,16 +669,28 @@ void MID_FN(mid_chain_init)() {
 int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
 #endif
 
+bool MID_FN(mid_chain_args_ok)(const MidChainArgs& a) {
+#ifndef MID_VARIANT
+    if (a.rec.n_embd == 2048) return mid_chain_args_ok_a3b(a);
+#endif
+#ifdef MID_VARIANT
+    const bool fp16s_ok = !a.rec.state_fp16s || (a.stamps == nullptr && types_ok_fp16s(a));
+#else
+    const bool fp16s_ok = !a.rec.state_fp16s;
+#endif
+    return fp16s_ok && a.ctas >= 0 && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT &&
+           types_ok(a) && a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr &&
+           a.rec.z != nullptr && ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 &&
+           ((uintptr_t) a.wo & 15) == 0 && ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 &&
+           a.rec.n_embd == MID_N && a.rec.h_v == R_HV && a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0;
+}
+
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
     const MidDev& d = mid_dev();
-    return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
-           a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr && a.rec.z != nullptr &&
-           ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 && ((uintptr_t) a.wo & 15) == 0 &&
-           ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == MID_N && a.rec.h_v == R_HV &&
-           a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0;
+    return d.ok && a.ctas <= d.ctas && MID_FN(mid_chain_args_ok)(a);
 }
 
 void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
@@ -649,7 +703,12 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
         std::exit(1);
     }
     MP p{};
-    p.geo = make_geo(a.type_q, a.type_z, a.type_o, o_rc(a.T));
+#ifdef MID_VARIANT
+    const int geo_t = fp16s_uses_xt(a) ? XT : a.T;
+#else
+    const int geo_t = a.T;
+#endif
+    p.geo = make_geo(a.type_q, a.type_z, a.type_o, o_rc(geo_t));
     p.T = a.T;
     p.xq = static_cast<const uint8_t*>(a.xq);
     p.wq = static_cast<const uint8_t*>(a.wq);
@@ -665,7 +724,10 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.stamps = a.stamps;
     p.lay = a.ord;
     CUtensorMap stm_map;
-    if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
+    const CUtensorMapDataType st_ty =
+        a.rec.state_fp16s ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
+    const uint64_t st_stride = (uint64_t) R_HV * S * (a.rec.state_fp16s ? 2 : 4);
+    if (!tmap_2d(&stm_map, a.rec.state, st_ty, (uint64_t) R_HV * S, S, st_stride, S, S)) {
         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
         std::exit(1);
     }
@@ -674,7 +736,13 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);
     if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (2 * NCTR + 1) * 4, (cudaStream_t) stream);
-    launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
+#ifdef MID_VARIANT
+    const MFn fn = a.rec.state_fp16s ? mid_pick_fp16s(a.T, a.type_q, a.type_z, a.type_o)
+                                     : mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr);
+#else
+    const MFn fn = mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr);
+#endif
+    launch_pdl(fn, dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "mid_chain: %s", cudaGetErrorString(e));

@@ -154,7 +154,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
             ma.type_q = wqkv->native_type; ma.type_z = wg->native_type; ma.type_o = wout->native_type;
             DecRecArgs& ra = ma.rec;
-            ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+            ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_words;
             ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
             ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
             ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
@@ -162,6 +162,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
+            ra.state_fp16s = g.gdn_state_fp16s;
             ma.bo = v_.bo_;
             mid_ok = mid_chain_supported(ma);
         }

@@ -999,7 +999,7 @@ if(BUILD_TESTING)
     target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
     target_link_options(conversation_transfer_test PRIVATE
       -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
-      -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError)
+      -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaMemsetAsync)
     target_link_libraries(conversation_transfer_test PRIVATE model_qwen4exp_engine)
     basalt_cpu_test(NAME conversation_transfer_test COMMAND conversation_transfer_test)
     set_tests_properties(conversation_transfer_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)

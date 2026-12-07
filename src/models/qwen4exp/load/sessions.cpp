@@ -279,6 +279,9 @@ int sessions(Context& context) {
         }
     }
     if (o.batch > 0) {
+        if (g.gdn_state_fp16s)
+            basalt::log::info("basalt generate", "FP16-scaled GDN: %.2f MiB of recurrent state and convolution history per slot",
+                             basalt::core::GdnStateLayout(g).bytes(g.n_gdn_layers()) / 1048576.0);
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
         slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's

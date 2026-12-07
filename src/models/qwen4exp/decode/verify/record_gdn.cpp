@@ -27,8 +27,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         !native_of(wout, v.name("ssm_out.weight"), err))
         return false;
     const int64_t gi = gdn_idx[(size_t) l];
-    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_words;
+    float* conv = state + GdnStateLayout(g).state_data_words();
     float* qkv = v_.qkv_L_ + (size_t) gi * MT * C;
     float* hb = v_.h_L_ + (size_t) gi * MT * C;
     float* gate = v_.gate_L_ + (size_t) gi * MT * HV;
@@ -49,7 +49,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
         goto gdn_done;
     }
-    if (v_.batch_rec_ && batch_gdn_in_place(N)) {
+    if (g.gdn_state_fp16s || (v_.batch_rec_ && batch_gdn_in_place(N))) {
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -60,9 +60,9 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
-        ra.o = v_.y_; ra.single_in_place = true;
+        ra.o = v_.y_; ra.single_in_place = v_.batch_rec_; ra.state_fp16s = g.gdn_state_fp16s;
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        dec_gdn_gates(ra, n, v_.gab_, cs);
+        if (v_.batch_rec_) dec_gdn_gates(ra, n, v_.gab_, cs);
         if (pair_ok) {
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C, wg->native_type, wg->native_data,
                                    v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
@@ -70,8 +70,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
-        dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0,
-                              v_.gab_);
+        if (v_.batch_rec_) {
+            dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_words, n, std::min(n, kVerifySegMaxT), n, cs,
+                                  nullptr, 0, 0, v_.gab_);
+        } else {
+            dec_gdn_rec_split(ra, n, cs);
+            dec_gdn_rec_norm(ra, n, cs);
+        }
         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         return true;
     }
@@ -83,7 +88,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
     const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT) ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
+        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_words, n, n, cs);
         else dec_gdn_rec(ra, n, cs);
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
@@ -181,7 +186,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     }
     }
     if (v_.batch_rec_) {   // each row from its segment's conv history, the slots read from the table
-        gdn_conv_l2_seg(v_.segb_, (size_t) gi * gdn_floats + (size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+        gdn_conv_l2_seg(v_.segb_, (size_t) gi * gdn_words + GdnStateLayout(g).state_data_words(),
                         qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs);
     } else
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
@@ -194,7 +199,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
-        gdn_step_norm_seg(v_.segb_, (size_t) gi * gdn_floats, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data,
+        gdn_step_norm_seg(v_.segb_, (size_t) gi * gdn_words, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data,
                           EPS, v_.y_, (int) HK, (int) HV, n, cs, g.gdn_gate_silu);
     } else
     gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,

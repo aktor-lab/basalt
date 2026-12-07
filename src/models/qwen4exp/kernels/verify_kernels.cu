@@ -475,9 +475,10 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 }
 
 // the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+template<bool FP16S>
+__device__ __forceinline__ void commit_seg(const GdnCommitSeg& s, int conv_blocks) {
     const SegRow r = s.rows[blockIdx.y];
-    const int n = min(r.n_keep, kVerifySegMaxT);
+    const int n = min(r.n_keep, FP16S ? kDecMaxT : kVerifySegMaxT);
     if (r.j != 0 || n <= 0) return;
     GdnCommitLayers a;
     a.state = r.gdn + s.state_off;
@@ -486,7 +487,16 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+    if constexpr (FP16S) gdn_dev::commit_fp16s_layers_body(a, n, conv_blocks);
+    else commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+    commit_seg<false>(s, conv_blocks);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_commit_fp16s_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+    commit_seg<true>(s, conv_blocks);
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
@@ -972,8 +982,9 @@ void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_seg_kernel<<<dim3((unsigned) (blocks > 0 ? blocks : 1), (unsigned) a.n_rows), dim3(32, RG), 0,
-                                   (cudaStream_t) stream>>>(a, conv_blocks);
+    const dim3 grid((unsigned) (blocks > 0 ? blocks : 1), (unsigned) a.n_rows), block(32, RG);
+    if (a.state_fp16s) gdn_commit_fp16s_seg_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    else gdn_commit_layers_seg_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
     check("gdn_commit_layers_seg");
 }
 

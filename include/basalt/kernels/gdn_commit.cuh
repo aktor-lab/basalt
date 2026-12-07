@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/gdn_state.cuh"
 
 #include <cuda_runtime.h>
 
@@ -127,6 +128,75 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
         }
         cur_state = next_state;
         if (next_state) cur = nxt;
+    }
+}
+
+
+// E8M0-scaled FP16 commit body: loads scaled FP16 state into FP32 registers, accumulates all `n` tokens
+// in chunks of 8 in FP32 (matching rec_block and mid_chain), and writes back E8M0-scaled FP16 state.
+// Default FP32 commit_layers_body above is completely untouched.
+__device__ __forceinline__ void commit_fp16s_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
+    constexpr int CHUNK = 8;
+    __shared__ float sk[CHUNK][S];
+    __shared__ float red[2][RG][32];
+    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks;
+    const int col_local = threadIdx.x, rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;
+    const int qk = S * a.h_k;
+    for (int i = blockIdx.x; i < per_layer * a.n_layers; i += gridDim.x) {
+        const int l = i / per_layer, j = i % per_layer;
+        if (j < per_state) {
+            if (a.conv_only) continue;
+            const int head = j >> 2, cblk = j & 3;
+            const int col = cblk * 32 + col_local;
+            const int qh = head % a.h_k;
+            const float* hbuf = a.h + (size_t) l * a.h_stride;
+            const float* gate = a.gate + (size_t) l * a.gb_stride;
+            const float* beta = a.beta + (size_t) l * a.gb_stride;
+            float* base = a.state + (size_t) l * a.state_stride;
+            float s[RPG];
+            state_load_fp16s(base, a.h_v, rg, head, col, s);
+            for (int t0 = 0; t0 < n; t0 += CHUNK) {
+                const int chunk = min(n - t0, CHUNK);
+                float k[CHUNK], v[CHUNK], g[CHUNK], b[CHUNK];
+#pragma unroll
+                for (int t = 0; t < CHUNK; ++t) {
+                    if (t >= chunk) break;
+                    const float* ht = hbuf + (size_t) (t0 + t) * a.C;
+                    k[t] = ht[qk + qh * S + tid];
+                    v[t] = ht[2 * qk + head * S + col];
+                    g[t] = gate[(size_t) (t0 + t) * a.h_v + head];
+                    b[t] = beta[(size_t) (t0 + t) * a.h_v + head];
+                }
+                __syncthreads();
+#pragma unroll
+                for (int t = 0; t < CHUNK; ++t) {
+                    if (t >= chunk) break;
+                    sk[t][tid] = k[t];
+                }
+                __syncthreads();
+#pragma unroll
+                for (int t = 0; t < CHUNK; ++t) {
+                    if (t >= chunk) break;
+                    const float gt = __expf(g[t]);
+                    float kv = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[t][rg * RPG + r], kv);
+                    red[t & 1][rg][col_local] = kv;
+                    __syncthreads();
+                    const float kv_col = red[t & 1][0][col_local] + red[t & 1][1][col_local] + red[t & 1][2][col_local] +
+                                         red[t & 1][3][col_local];
+                    const float delta = (v[t] - gt * kv_col) * b[t];
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) s[r] = fmaf(gt, s[r], sk[t][rg * RPG + r] * delta);
+                }
+            }
+            state_store_fp16s(base, a.h_v, rg, head, col, s);
+        } else {
+            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + state_data_words<true>(a.h_v),
+                              a.qkv + (size_t) l * a.h_stride, a.C, n,
+                              (j - per_state) * 32 * RG + tid);
+        }
     }
 }
 

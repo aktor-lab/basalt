@@ -81,8 +81,7 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
     const int64_t CB = 2 + MT;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_words = GdnStateLayout(g).layer_words();
     const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch commit capture failed";
@@ -97,12 +96,13 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         {   // every segment's GDN layers in one launch (the keep counts come from the table)
             GdnCommitSeg ga;
-            ga.rows = segb_; ga.state_off = (size_t) gdn_index * gdn_floats; ga.state_stride = gdn_floats;
+            ga.rows = segb_; ga.state_off = (size_t) gdn_index * gdn_words; ga.state_stride = gdn_words;
             ga.h = h_L_ + (size_t) gdn_index * MT * C; ga.qkv = qkv_L_ + (size_t) gdn_index * MT * C;
             ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
             ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
             ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = R;
-            ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
+            ga.single_in_place = g.gdn_state_fp16s || batch_gdn_in_place(g.n_embd);
+            ga.state_fp16s = g.gdn_state_fp16s;
             for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
             gdn_commit_layers_seg(ga, cs_, kCommitBlocks);
         }

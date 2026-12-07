@@ -231,6 +231,7 @@ struct ConversationCheckpoint {
     /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
     enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
     Source source = kTurnEnd;
+    uint32_t state_format = 0;  ///< optional format version for the model-specific running state
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
     /// The model's running state, its parts as the model names them.

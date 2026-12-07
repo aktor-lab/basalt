@@ -44,6 +44,7 @@ struct Prefill::Impl {
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     float* bo = nullptr;
     // GDN
+    float* gdn_bridge = nullptr;  // one FP32 recurrent matrix for bulk prefill
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;
     // QSA

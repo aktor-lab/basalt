@@ -165,7 +165,8 @@ size_t QfnEngine::running_bytes(int b) {
     std::string err;
     if (!basalt::core::conversation_session_sizes(g, slot_state(b), z, err)) return 0;
     const basalt::core::SessionState& u = slot_state(b);
-    return kHeadBytes + z.gdn + (u.ple_hist ? z.ple : 0) + (size_t) u.qsa_alloc * (z.tail + z.dead + z.block_pos) +
+    const size_t version_bytes = g.gdn_state_fp16s ? sizeof(uint32_t) : 0;
+    return kHeadBytes + version_bytes + z.gdn + (u.ple_hist ? z.ple : 0) + (size_t) u.qsa_alloc * (z.tail + z.dead + z.block_pos) +
            (df2_on && (size_t) b < df2_hooks.size() ? df2_hooks[(size_t) b].running_bytes() : 0);
 }
 
@@ -184,13 +185,17 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     }
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
-    s.head.assign(kHeadBytes, 0);
+    s.head_format = basalt::core::GdnStateLayout(g).checkpoint_format();
+    const size_t version_bytes = s.head_format ? sizeof(s.head_format) : 0;
+    s.head.assign(kHeadBytes + version_bytes, 0);
     if (save) {
-        std::memcpy(s.head.data(), u.ple_prev, 2 * sizeof(int32_t));
+        if (version_bytes) std::memcpy(s.head.data(), &s.head_format, version_bytes);
+        uint8_t* head = s.head.data() + version_bytes;
+        std::memcpy(head, u.ple_prev, 2 * sizeof(int32_t));
         const std::vector<VisImg> imgs = vis_head_imgs(b, pos);
         const int32_t n = (int32_t) imgs.size();
-        std::memcpy(s.head.data() + 2 * sizeof(int32_t), &n, sizeof n);
-        if (n > 0) std::memcpy(s.head.data() + 3 * sizeof(int32_t), imgs.data(), (size_t) n * sizeof(VisImg));
+        std::memcpy(head + 2 * sizeof(int32_t), &n, sizeof n);
+        if (n > 0) std::memcpy(head + 3 * sizeof(int32_t), imgs.data(), (size_t) n * sizeof(VisImg));
     }
     s.regions.clear();
     s.regions.push_back({u.gdn_state, z.gdn});
@@ -209,6 +214,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
+    if (g.gdn_state_fp16s) head += sizeof(uint32_t);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
         int32_t n = 0;
