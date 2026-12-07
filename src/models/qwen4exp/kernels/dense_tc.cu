@@ -2326,7 +2326,12 @@ __global__ void __launch_bounds__(256, 2) dtc_q6k_n32_2cta_kernel(const __grid_c
 }
 
 static int dense_tc_mtile_smem_x_mode() {
-    return (int) basalt::core::exp_flag("dense_tc_mtile_smem_x", 0.0);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+    constexpr double kDefaultSmemX = 3.0;
+#else
+    constexpr double kDefaultSmemX = 0.0;
+#endif
+    return (int) basalt::core::exp_flag("dense_tc_mtile_smem_x", kDefaultSmemX);
 }
 
 template<bool IS_PAIR>
@@ -2383,11 +2388,21 @@ __global__ void __launch_bounds__(256, 2) dense_tc_pair_mtile_kernel(const __gri
 }
 
 static int dense_tc_mtile_mode() {
-    return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", 0.0);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+    constexpr double kDefaultMode = 1.0;
+#else
+    constexpr double kDefaultMode = 0.0;
+#endif
+    return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", kDefaultMode);
 }
 
 static int dense_tc_mtile_min_ncols() {
-    const int v = (int) basalt::core::exp_flag("dense_tc_mtile_min_ncols", (double) (kMaxCols + 1));
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+    constexpr double kDefaultMinNcols = 32.0;
+#else
+    constexpr double kDefaultMinNcols = (double) (kMaxCols + 1);
+#endif
+    const int v = (int) basalt::core::exp_flag("dense_tc_mtile_min_ncols", kDefaultMinNcols);
     return v > kMaxCols ? v : (kMaxCols + 1);
 }
 
