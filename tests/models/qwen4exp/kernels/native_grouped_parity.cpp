@@ -283,6 +283,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     int calls = 0, bad = 0;
     size_t written = 0;
     for (const int base : {0, 7}) {
+        if (base >= S.cap) continue;
         for (const int groups : {0, 1, 2, 3, 5, 8, 24}) {
             const int ng = S.plan(groups, base, rng);
             const auto ref = S.result(true, 0, 0x00, s);
