@@ -162,7 +162,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
-            ra.state_fp16s = g.gdn_state_fp16s;
+            ra.state_dtype = g.gdn_state_dtype;
             ma.bo = v_.bo_;
             mid_ok = mid_chain_supported(ma);
         }

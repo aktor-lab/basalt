@@ -17,6 +17,8 @@
 
 #include "basalt/core/weights.hpp"
 
+#include "basalt/kernels/gdn_state_dtype.hpp"
+
 #include <cstdint>
 #include <string>
 
@@ -62,7 +64,7 @@ struct ModelGeometry {
     int64_t ffn_width() const { return n_ff; }   ///< the width of the gated MLP a layer runs besides its routed experts
     bool norm_topk = true;         ///< the router's ten weights are renormalised to sum to one (`expert_weights_norm`)
 
-    bool gdn_state_fp16s = false;   ///< compact recurrent matrix, with FP32 convolution history
+    basalt::kernels::GdnStateDtype gdn_state_dtype = basalt::kernels::GdnStateDtype::Fp32;   ///< recurrent matrix storage dtype, with FP32 conv history
     bool gdn_gate_silu = false;    ///< the GDN output gate is silu(z); false: sigmoid(z) (`ssm.output_gate_activation`)
 
     // per-layer embeddings (PLE): the layer it feeds, the table's row width and the id that ends a document

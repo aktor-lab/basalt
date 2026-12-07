@@ -223,7 +223,7 @@ using DmRecClusterPtr = cg::cluster_group*;
 // head's raw output goes to a.o for dec_gdn_rec_norm.  GIN (with SPLIT): the gates come computed, alpha of token t at
 // gin_a[t * h_v + gh] and beta at gin_b[t * h_v + gh] (dec_gdn_gates).
 template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool GIN = false,
-         bool FP16S = false, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT, GIN>>
+         GdnStateDtype STY = GdnStateDtype::Fp32, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT, GIN>>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           DmRecClusterPtr cluster, const float* gin_a = nullptr,
                                           const float* gin_b = nullptr) {
@@ -238,14 +238,16 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // ---- constants (the state too: the window does not write it)
     float s[RPG];
     const size_t row_stride = (size_t) a.h_v * S;
-    if constexpr (FP16S) {
+    if constexpr (STY == GdnStateDtype::Fp16Scaled) {
         gdn_dev::state_load_fp16s(a.state, a.h_v, rg, gh, col, s);
+    } else if constexpr (STY == GdnStateDtype::Fp8Scaled) {
+        gdn_dev::state_load_fp8s(a.state, a.h_v, rg, gh, col, s);
     } else {
         const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     }
-    const float* hist = a.state + gdn_dev::state_data_words<FP16S>(a.h_v);
+    const float* hist = a.state + gdn_dev::state_data_words<STY>(a.h_v);
     const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + gh * S + col;
     const int lcq = hm.lq * S + tid, lck = hm.nkl * S + hm.lq * S + tid, lcv = 2 * hm.nkl * S + head * S + col;
     float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
@@ -329,8 +331,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) break;
-        yq[t] = is_tree ? conv_silu_tree<MAXT, FP16S>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
-        yk[t] = is_tree ? conv_silu_tree<MAXT, FP16S>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
+        constexpr bool NO_LOCAL = (STY != GdnStateDtype::Fp32);
+        yq[t] = is_tree ? conv_silu_tree<MAXT, NO_LOCAL>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
+        yk[t] = is_tree ? conv_silu_tree<MAXT, NO_LOCAL>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
         float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
         for (int o = 16; o > 0; o >>= 1) {
             sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -338,7 +341,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         }
         if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         if (rg == 1) {
-            const float yv = is_tree ? conv_silu_tree<MAXT, FP16S>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
+            const float yv = is_tree ? conv_silu_tree<MAXT, NO_LOCAL>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
             sm.v[t][lane] = yv;
             a.h[(size_t) t * C + cv] = yv;
         }
@@ -457,8 +460,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     stamp(a, 6);
     if constexpr (SPLIT) {
         if (a.single_in_place && T == 1 && !is_tree) {   // this block's slice of the state after the row, where it was read
-            if constexpr (FP16S) {
+            if constexpr (STY == GdnStateDtype::Fp16Scaled) {
                 gdn_dev::state_store_fp16s(const_cast<float*>(a.state), a.h_v, rg, gh, col, s);
+            } else if constexpr (STY == GdnStateDtype::Fp8Scaled) {
+                gdn_dev::state_store_fp8s(const_cast<float*>(a.state), a.h_v, rg, gh, col, s);
             } else {
                 float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -543,7 +548,13 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
 template<int MAXT, int NJ>
 __global__ void __launch_bounds__(S) rec_fp16s_split_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT), true, false> sm;
-    rec_block<MAXT, NJ, true, false, false, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+    rec_block<MAXT, NJ, true, false, false, GdnStateDtype::Fp16Scaled>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
+
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_fp8s_split_kernel(const DecRecArgs a, int T) {
+    __shared__ RecSmem<NJ, rec_rows(MAXT), true, false> sm;
+    rec_block<MAXT, NJ, true, false, false, GdnStateDtype::Fp8Scaled>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
@@ -609,8 +620,21 @@ __global__ void __launch_bounds__(S) rec_fp16s_split_seg_kernel(const DecRecArgs
     __shared__ RecSmem<NJ, rec_rows(MAXT), true, true> sm;
     const DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
     const float* ga = gates + (size_t) r.row0 * a.h_v;
-    rec_block<MAXT, NJ, true, false, true, true>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, ga,
-                                                 ga + (size_t) n_tok * a.h_v);
+    rec_block<MAXT, NJ, true, false, true, GdnStateDtype::Fp16Scaled>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm,
+                                                                      nullptr, ga, ga + (size_t) n_tok * a.h_v);
+}
+
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_fp8s_split_seg_kernel(const DecRecArgs a0, const SegRow* rows,
+                                                               size_t state_off, const SegDst* dst, size_t off_c,
+                                                               size_t off_hv, const float* gates, int n_tok) {
+    const SegRow r = rows[blockIdx.y];
+    if (r.j != 0) return;
+    __shared__ RecSmem<NJ, rec_rows(MAXT), true, true> sm;
+    const DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
+    const float* ga = gates + (size_t) r.row0 * a.h_v;
+    rec_block<MAXT, NJ, true, false, true, GdnStateDtype::Fp8Scaled>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm,
+                                                                     nullptr, ga, ga + (size_t) n_tok * a.h_v);
 }
 
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
@@ -684,7 +708,7 @@ template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_spli
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
-        mapped_heads(a) < 1 || a.state_fp16s) {
+        mapped_heads(a) < 1 || gdn_state_is_scaled(a.state_dtype)) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
@@ -708,7 +732,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst, size_t off_c, size_t off_hv) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
-        a.h_v % a.h_k != 0 || a.nk != 0 || a.state_fp16s) {
+        a.h_v % a.h_k != 0 || a.nk != 0 || gdn_state_is_scaled(a.state_dtype)) {
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
@@ -737,7 +761,7 @@ bool dec_gdn_rec_seg_split_args_ok(const DecRecArgs& a, const SegRow* rows, int 
                                    const SegDst* /*dst*/, const float* gates) {
     return n_rows >= 1 && max_n >= 1 && max_n <= kDecMaxT && n_tok >= 1 && n_tok <= kDecBatchRows && rows != nullptr &&
            a.o != nullptr && gates != nullptr && dec_gdn_rec_supported(a.n_embd) && a.h_k > 0 && a.h_v % a.h_k == 0 &&
-           a.nk == 0 && (!a.state_fp16s || a.n_embd == 2048);
+           a.nk == 0 && (!gdn_state_is_scaled(a.state_dtype) || a.n_embd == 2048);
 }
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
@@ -748,9 +772,12 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (a.state_fp16s) {
+    if (a.state_dtype == GdnStateDtype::Fp16Scaled) {
         if (max_n <= 8) launch_pdl(rec_fp16s_split_seg_kernel<8, 8>, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok);
         else launch_pdl(rec_fp16s_split_seg_kernel<16, 8>, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok);
+    } else if (a.state_dtype == GdnStateDtype::Fp8Scaled) {
+        if (max_n <= 8) launch_pdl(rec_fp8s_split_seg_kernel<8, 8>, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok);
+        else launch_pdl(rec_fp8s_split_seg_kernel<16, 8>, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok);
     } else {
         by_width<SplitSegK>(a.n_embd, max_n,
                             [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok); });
@@ -762,7 +789,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 
 bool dec_gdn_rec_split_args_ok(const DecRecArgs& a, int n_tok) {
     return n_tok >= 1 && n_tok <= kDecMaxT && dec_gdn_rec_supported(a.n_embd) && a.h_k > 0 && a.h_v % a.h_k == 0 &&
-           a.o != nullptr && mapped_heads(a) >= 1 && (!a.state_fp16s || (a.n_embd == 2048 && a.nk == 0));
+           a.o != nullptr && mapped_heads(a) >= 1 && (!gdn_state_is_scaled(a.state_dtype) || (a.n_embd == 2048 && a.nk == 0));
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
@@ -772,9 +799,12 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (a.state_fp16s) {
+    if (a.state_dtype == GdnStateDtype::Fp16Scaled) {
         if (n_tok <= 8) launch_pdl(rec_fp16s_split_kernel<8, 8>, grid, block, 0, s, a, n_tok);
         else launch_pdl(rec_fp16s_split_kernel<16, 8>, grid, block, 0, s, a, n_tok);
+    } else if (a.state_dtype == GdnStateDtype::Fp8Scaled) {
+        if (n_tok <= 8) launch_pdl(rec_fp8s_split_kernel<8, 8>, grid, block, 0, s, a, n_tok);
+        else launch_pdl(rec_fp8s_split_kernel<16, 8>, grid, block, 0, s, a, n_tok);
     } else {
         by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }

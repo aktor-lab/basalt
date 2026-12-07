@@ -291,7 +291,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const size_t bridge_values = g.gdn_state_fp16s ? core::GdnStateLayout(g).matrix_values : 0;
+    const size_t bridge_values = basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype) ? core::GdnStateLayout(g).matrix_values : 0;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -425,7 +425,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const size_t bridge_values = g.gdn_state_fp16s ? core::GdnStateLayout(g).matrix_values : 0;
+    const size_t bridge_values = basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype) ? core::GdnStateLayout(g).matrix_values : 0;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, bridge_values), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T)}), ok);

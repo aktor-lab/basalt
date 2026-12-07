@@ -153,12 +153,17 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             const std::string name = kv.substr(0, eq);
             if (name == "gdn_state_dtype") {
                 const std::string value = kv.substr(eq + 1);
-                if (value != "fp32" && value != "fp16_scaled") {
-                    basalt::log::error("basalt generate", "--exp gdn_state_dtype must be fp32 or fp16_scaled");
+                if (value == "fp32") {
+                    o.gdn_state_dtype = basalt::kernels::GdnStateDtype::Fp32;
+                } else if (value == "fp16_scaled") {
+                    o.gdn_state_dtype = basalt::kernels::GdnStateDtype::Fp16Scaled;
+                } else if (value == "fp8_scaled") {
+                    o.gdn_state_dtype = basalt::kernels::GdnStateDtype::Fp8Scaled;
+                } else {
+                    basalt::log::error("basalt generate", "--exp gdn_state_dtype must be fp32, fp16_scaled, or fp8_scaled");
                     code = 2;
                     return true;
                 }
-                o.gdn_state_fp16s = value == "fp16_scaled";
             } else {
                 basalt::core::diagnostics().exp[name] = std::atof(kv.c_str() + eq + 1);
             }
@@ -181,12 +186,15 @@ std::optional<int> finish_flags(Options& o) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
     }
-    if (o.gdn_state_fp16s) {
+    if (basalt::kernels::gdn_state_is_scaled(o.gdn_state_dtype)) {
         if (o.deterministic_parity || o.diag_fixed_experts || !o.spec_oracle.empty()) {
-            basalt::log::error("basalt generate", "FP16-scaled GDN state is incompatible with exact parity modes");
+            basalt::log::error("basalt generate", "Scaled GDN state is incompatible with exact parity modes");
             return 2;
         }
-        o.lossy.push_back({"gdn_state_dtype=fp16_scaled", "GDN recurrent state stored as E8M0-scaled FP16 (FP32 register accumulation)"});
+        if (o.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp8Scaled)
+            o.lossy.push_back({"gdn_state_dtype=fp8_scaled", "GDN recurrent state stored as FP32-scaled FP8-E4M3 (FP32 register accumulation)"});
+        else
+            o.lossy.push_back({"gdn_state_dtype=fp16_scaled", "GDN recurrent state stored as E8M0-scaled FP16 (FP32 register accumulation)"});
     }
     char effect[128];
     if (o.relaxed_drafting > 0.0f) {

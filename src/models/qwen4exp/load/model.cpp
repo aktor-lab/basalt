@@ -32,11 +32,14 @@ int model(Context& context) {
                     basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
                     return 1;
                 }
-                if (o.gdn_state_fp16s) {
+                if (basalt::kernels::gdn_state_is_scaled(o.gdn_state_dtype)) {
                     if (shape_of(g) != kA3bShape || g.dense() || g.n_gdn_layers() != 30)
-                        return fatal_start_error("gdn_state_dtype=fp16_scaled requires the 30-GDN-layer Qwen4 A3B geometry");
-                    g.gdn_state_fp16s = true;
-                    basalt::log::info("basalt generate", "gdn_state_dtype=fp16_scaled (per-32-element E8M0-scaled FP16, FP32 register accumulation)");
+                        return fatal_start_error("scaled gdn_state_dtype requires the 30-GDN-layer Qwen4 A3B geometry");
+                    g.gdn_state_dtype = o.gdn_state_dtype;
+                    if (g.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp8Scaled)
+                        basalt::log::info("basalt generate", "gdn_state_dtype=fp8_scaled (per-32-element FP32-scaled FP8-E4M3, FP32 register accumulation)");
+                    else
+                        basalt::log::info("basalt generate", "gdn_state_dtype=fp16_scaled (per-32-element E8M0-scaled FP16, FP32 register accumulation)");
                 }
                 select_shape(g);
                 K = g.n_expert_used;

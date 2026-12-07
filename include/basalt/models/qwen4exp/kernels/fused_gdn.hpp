@@ -12,6 +12,8 @@
 //   y  = rmsnorm(o) * gamma * sigmoid(z)
 #pragma once
 
+#include "basalt/kernels/gdn_state_dtype.hpp"
+
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -30,6 +32,6 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
                          const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                         void* stream, bool state_fp16s = false);
+                         void* stream, GdnStateDtype state_dtype = GdnStateDtype::Fp32);
 
 }  // namespace basalt::kernels

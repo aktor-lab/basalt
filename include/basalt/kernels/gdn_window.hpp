@@ -12,6 +12,8 @@
 // gate's activation (GdnGate) are the model's.  State layout [S rows][h_v][S cols] fp32, then the conv history
 // [C][3]; value head h meets key head h % h_k.
 #pragma once
+#include "basalt/kernels/gdn_state_dtype.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -56,7 +58,7 @@ struct DecRecArgs {
     // a segmented batch call (dec_gdn_rec_seg_split): a segment of one row writes the state after it back into its
     // state (its conv history is left to a conv-only commit) - the commit of that row, bitwise, without its pass
     bool single_in_place = false;
-    bool state_fp16s = false;         // E8M0-scaled FP16 matrix + scales followed by FP32 conv history
+    GdnStateDtype state_dtype = GdnStateDtype::Fp32;  // Fp32, Fp16Scaled, or Fp8Scaled matrix + scales followed by FP32 conv history
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
@@ -126,11 +128,13 @@ struct GdnCommitLayers {
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
     int conv_only = 0;   // the conv history alone (the state was written in place by its window)
-    bool state_fp16s = false;
+    GdnStateDtype state_dtype = GdnStateDtype::Fp32;
 };
-/// Bridge one recurrent matrix between E8M0-scaled FP16 and bulk prefill's FP32 scratch.
+/// Bridge one recurrent matrix between scaled FP16/FP8 and bulk prefill's FP32 scratch.
 void gdn_state_unpack_fp16s(const float* packed, float* fp32, int h_v, void* stream);
 void gdn_state_pack_fp16s(const float* fp32, float* packed, int h_v, void* stream);
+void gdn_state_unpack_fp8s(const float* packed, float* fp32, int h_v, void* stream);
+void gdn_state_pack_fp8s(const float* fp32, float* packed, int h_v, void* stream);
 
 /// Host-side argument validation for dec_gdn_rec_split and dec_gdn_rec_seg_split (usable in CPU-only tests).
 bool dec_gdn_rec_split_args_ok(const DecRecArgs& a, int n_tok);

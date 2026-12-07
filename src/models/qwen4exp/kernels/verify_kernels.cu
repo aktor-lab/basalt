@@ -475,10 +475,10 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 }
 
 // the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
-template<bool FP16S>
+template<GdnStateDtype STY>
 __device__ __forceinline__ void commit_seg(const GdnCommitSeg& s, int conv_blocks) {
     const SegRow r = s.rows[blockIdx.y];
-    const int n = min(r.n_keep, FP16S ? kDecMaxT : kVerifySegMaxT);
+    const int n = min(r.n_keep, STY != GdnStateDtype::Fp32 ? kDecMaxT : kVerifySegMaxT);
     if (r.j != 0 || n <= 0) return;
     GdnCommitLayers a;
     a.state = r.gdn + s.state_off;
@@ -487,16 +487,21 @@ __device__ __forceinline__ void commit_seg(const GdnCommitSeg& s, int conv_block
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    if constexpr (FP16S) gdn_dev::commit_fp16s_layers_body(a, n, conv_blocks);
+    if constexpr (STY == GdnStateDtype::Fp16Scaled) gdn_dev::commit_fp16s_layers_body(a, n, conv_blocks);
+    else if constexpr (STY == GdnStateDtype::Fp8Scaled) gdn_dev::commit_fp8s_layers_body(a, n, conv_blocks);
     else commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
 }
 
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
-    commit_seg<false>(s, conv_blocks);
+    commit_seg<GdnStateDtype::Fp32>(s, conv_blocks);
 }
 
 __global__ void __launch_bounds__(32 * RG) gdn_commit_fp16s_seg_kernel(GdnCommitSeg s, int conv_blocks) {
-    commit_seg<true>(s, conv_blocks);
+    commit_seg<GdnStateDtype::Fp16Scaled>(s, conv_blocks);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_commit_fp8s_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+    commit_seg<GdnStateDtype::Fp8Scaled>(s, conv_blocks);
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
@@ -983,7 +988,8 @@ void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const dim3 grid((unsigned) (blocks > 0 ? blocks : 1), (unsigned) a.n_rows), block(32, RG);
-    if (a.state_fp16s) gdn_commit_fp16s_seg_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    if (a.state_dtype == GdnStateDtype::Fp16Scaled) gdn_commit_fp16s_seg_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    else if (a.state_dtype == GdnStateDtype::Fp8Scaled) gdn_commit_fp8s_seg_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
     else gdn_commit_layers_seg_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
     check("gdn_commit_layers_seg");
 }

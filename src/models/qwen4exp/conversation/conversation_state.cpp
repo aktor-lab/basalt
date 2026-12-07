@@ -110,11 +110,17 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     for (size_t i = 0; i < key.size(); ++i)
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
     size_t recurrence = 0, scales = 0, convolution = 0;
-    const uint64_t mat_elem_bytes = g.gdn_state_fp16s ? sizeof(uint16_t) : sizeof(float);
+    const uint64_t mat_elem_bytes =
+        g.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp8Scaled  ? sizeof(uint8_t) :
+        g.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp16Scaled ? sizeof(uint16_t) : sizeof(float);
+    const uint64_t scale_elem_bytes =
+        g.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp8Scaled  ? sizeof(float) :
+        g.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp16Scaled ? sizeof(uint8_t) : 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size,
                               mat_elem_bytes}) ||
-        (g.gdn_state_fp16s &&
-         (!product(scales, {GdnStateLayout::kRowGroups, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
+        (scale_elem_bytes > 0 &&
+         (!product(scales, {GdnStateLayout::kRowGroups, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size,
+                            scale_elem_bytes}) ||
           !add(recurrence, scales))) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1), sizeof(float)}) ||
         !add(recurrence, convolution) ||

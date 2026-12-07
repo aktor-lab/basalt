@@ -54,7 +54,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     for (int s = 0; s < S; ++s) {
-        if (g.gdn_state_fp16s && lens != nullptr && lens[s] > kVerifySegMaxT) {
+        if (basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype) && lens != nullptr && lens[s] > kVerifySegMaxT) {
             err = "FP16-scaled GDN state does not support a verify segment longer than " + std::to_string(kVerifySegMaxT);
             return false;
         }

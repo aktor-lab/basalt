@@ -101,8 +101,8 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
             ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
             ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
             ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = R;
-            ga.single_in_place = g.gdn_state_fp16s || batch_gdn_in_place(g.n_embd);
-            ga.state_fp16s = g.gdn_state_fp16s;
+            ga.single_in_place = basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype) || batch_gdn_in_place(g.n_embd);
+            ga.state_dtype = g.gdn_state_dtype;
             for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
             gdn_commit_layers_seg(ga, cs_, kCommitBlocks);
         }

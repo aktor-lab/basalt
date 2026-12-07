@@ -34,7 +34,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
     ga.state_stride = gdn_words; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_keep = commit_;
     ga.n_layers = 1;
-    ga.state_fp16s = g.gdn_state_fp16s;
+    ga.state_dtype = g.gdn_state_dtype;
     return ga;
 }
 
@@ -52,7 +52,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
 
 bool Verifier::finisher_on() const {
     return g_commit_async && next_ == nullptr && lb_ == 0 && le_ >= g_->n_layers && commit_ctl_ != nullptr &&
-           fin_blocks_ > 0 && !g_->gdn_state_fp16s;
+           fin_blocks_ > 0 && !basalt::kernels::gdn_state_is_scaled(g_->gdn_state_dtype);
 }
 
 bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
@@ -110,7 +110,7 @@ bool Verifier::capture_commit(std::string& err) {
     try {
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cm_);
-        if (!g.gdn_state_fp16s) gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT, m_pend_, cm_);
+        if (!basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype)) gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT, m_pend_, cm_);
         int64_t qsa_index = 0;
         for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
         {   // every QSA layer's indexer appends in one launch, every GDN layer's replay in another
@@ -133,7 +133,7 @@ bool Verifier::capture_commit(std::string& err) {
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
             if (ok) {
-                if (ga.state_fp16s) gdn_commit_layers(ga, cm_, kCommitBlocks, std::min<int>((int) MT, kDecMaxT));
+                if (basalt::kernels::gdn_state_is_scaled(ga.state_dtype)) gdn_commit_layers(ga, cm_, kCommitBlocks, std::min<int>((int) MT, kDecMaxT));
                 else gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
             }
         }

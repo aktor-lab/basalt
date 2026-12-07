@@ -49,7 +49,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
         goto gdn_done;
     }
-    if (g.gdn_state_fp16s || (v_.batch_rec_ && batch_gdn_in_place(N))) {
+    if (basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype) || (v_.batch_rec_ && batch_gdn_in_place(N))) {
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -60,7 +60,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
-        ra.o = v_.y_; ra.single_in_place = v_.batch_rec_; ra.state_fp16s = g.gdn_state_fp16s;
+        ra.o = v_.y_; ra.single_in_place = v_.batch_rec_; ra.state_dtype = g.gdn_state_dtype;
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (v_.batch_rec_) dec_gdn_gates(ra, n, v_.gab_, cs);
         if (pair_ok) {

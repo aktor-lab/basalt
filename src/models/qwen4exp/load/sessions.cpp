@@ -279,8 +279,9 @@ int sessions(Context& context) {
         }
     }
     if (o.batch > 0) {
-        if (g.gdn_state_fp16s)
-            basalt::log::info("basalt generate", "FP16-scaled GDN: %.2f MiB of recurrent state and convolution history per slot",
+        if (basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype))
+            basalt::log::info("basalt generate", "%s GDN: %.2f MiB of recurrent state and convolution history per slot",
+                             g.gdn_state_dtype == basalt::kernels::GdnStateDtype::Fp8Scaled ? "FP8-scaled" : "FP16-scaled",
                              basalt::core::GdnStateLayout(g).bytes(g.n_gdn_layers()) / 1048576.0);
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);

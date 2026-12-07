@@ -144,8 +144,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).
-    if (o.gdn_state_fp16s && o.gpus.mode != basalt::program::GpuMode::One)
-        return fatal_start_error("gdn_state_dtype=fp16_scaled requires single-GPU placement");
+    if (basalt::kernels::gdn_state_is_scaled(o.gdn_state_dtype) && o.gpus.mode != basalt::program::GpuMode::One)
+        return fatal_start_error("scaled gdn_state_dtype requires single-GPU placement");
     const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
     if (dense_pack && o.gpus.mode != basalt::program::GpuMode::One)
         return fatal_start_error(o.model + " is a dense model: it runs on one GPU (--gpu-mode peer places experts, and layer split is not built for it yet)");

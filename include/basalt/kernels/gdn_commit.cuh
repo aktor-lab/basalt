@@ -132,10 +132,11 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
 }
 
 
-// E8M0-scaled FP16 commit body: loads scaled FP16 state into FP32 registers, accumulates all `n` tokens
-// in chunks of 8 in FP32 (matching rec_block and mid_chain), and writes back E8M0-scaled FP16 state.
+// Scaled FP16/FP8 commit body: loads scaled state into FP32 registers, accumulates all `n` tokens
+// in chunks of 8 in FP32 (matching rec_block and mid_chain), and writes back scaled state.
 // Default FP32 commit_layers_body above is completely untouched.
-__device__ __forceinline__ void commit_fp16s_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
+template<GdnStateDtype STY>
+__device__ __forceinline__ void commit_scaled_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
     constexpr int CHUNK = 8;
     __shared__ float sk[CHUNK][S];
     __shared__ float red[2][RG][32];
@@ -155,7 +156,8 @@ __device__ __forceinline__ void commit_fp16s_layers_body(const GdnCommitLayers& 
             const float* beta = a.beta + (size_t) l * a.gb_stride;
             float* base = a.state + (size_t) l * a.state_stride;
             float s[RPG];
-            state_load_fp16s(base, a.h_v, rg, head, col, s);
+            if constexpr (STY == GdnStateDtype::Fp8Scaled) state_load_fp8s(base, a.h_v, rg, head, col, s);
+            else state_load_fp16s(base, a.h_v, rg, head, col, s);
             for (int t0 = 0; t0 < n; t0 += CHUNK) {
                 const int chunk = min(n - t0, CHUNK);
                 float k[CHUNK], v[CHUNK], g[CHUNK], b[CHUNK];
@@ -191,13 +193,22 @@ __device__ __forceinline__ void commit_fp16s_layers_body(const GdnCommitLayers& 
                     for (int r = 0; r < RPG; ++r) s[r] = fmaf(gt, s[r], sk[t][rg * RPG + r] * delta);
                 }
             }
-            state_store_fp16s(base, a.h_v, rg, head, col, s);
+            if constexpr (STY == GdnStateDtype::Fp8Scaled) state_store_fp8s(base, a.h_v, rg, head, col, s);
+            else state_store_fp16s(base, a.h_v, rg, head, col, s);
         } else {
-            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + state_data_words<true>(a.h_v),
+            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + state_data_words<STY>(a.h_v),
                               a.qkv + (size_t) l * a.h_stride, a.C, n,
                               (j - per_state) * 32 * RG + tid);
         }
     }
+}
+
+__device__ __forceinline__ void commit_fp16s_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
+    commit_scaled_layers_body<GdnStateDtype::Fp16Scaled>(a, n, conv_blocks);
+}
+
+__device__ __forceinline__ void commit_fp8s_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
+    commit_scaled_layers_body<GdnStateDtype::Fp8Scaled>(a, n, conv_blocks);
 }
 
 }  // namespace basalt::kernels::gdn_dev

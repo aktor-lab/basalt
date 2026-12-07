@@ -2,12 +2,13 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/kernels/gdn_state_dtype.hpp"
 #include "basalt/program/options.hpp"
 
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
-    bool gdn_state_fp16s = false;
+    basalt::kernels::GdnStateDtype gdn_state_dtype = basalt::kernels::GdnStateDtype::Fp32;
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
