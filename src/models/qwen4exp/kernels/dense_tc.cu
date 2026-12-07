@@ -2625,13 +2625,8 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     const int raw_mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
     const int mtile_mode = (raw_mtile_mode != 0 && ncols >= dense_tc_mtile_min_ncols()) ? raw_mtile_mode : 0;
-    if (mtile_mode != 0) {
-        if (!dense_tc_supported(type, n_in, n_out, w) || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
-            ((uintptr_t) x & 3) != 0) {
-            basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out,
-                               ncols);
-            std::exit(1);
-        }
+    if (mtile_mode != 0 && dense_tc_supported(type, n_in, n_out, w) && n_out >= 1 && ((uintptr_t) w & 3) == 0 &&
+        ((uintptr_t) x & 3) == 0) {
         const auto s = (cudaStream_t) stream;
         bool launched = false;
         switch (type) {
@@ -2645,11 +2640,8 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
             default: launched = try_launch_mtile<23>(w, x, y, n_in, n_out, ncols, mtile_mode, s); break;
         }
         if (launched) {
-            const cudaError_t e = cudaGetLastError();
-            if (e != cudaSuccess) {
-                basalt::log::error("basalt", "dense_tc: %s", cudaGetErrorString(e));
-                std::exit(1);
-            }
+            const cudaError_t e = cudaPeekAtLastError();
+            if (e != cudaSuccess) basalt::log::error("basalt", "dense_tc: %s", cudaGetErrorString(e));
             return;
         }
     }
@@ -2717,19 +2709,12 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
     const int raw_mtile_mode = ncols > kMaxCols ? dense_tc_mtile_mode() : 0;
     const int mtile_mode = (raw_mtile_mode != 0 && ncols >= dense_tc_mtile_min_ncols()) ? raw_mtile_mode : 0;
-    if (mtile_mode != 0) {
-        if (!dense_tc_pair_supported(t0, t1, n_in) || n_out0 < 1 || n_out1 < 1 || ((uintptr_t) w0 & 15) != 0 ||
-            ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
-            basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
-            std::exit(1);
-        }
+    if (mtile_mode != 0 && dense_tc_pair_supported(t0, t1, n_in) && n_out0 >= 1 && n_out1 >= 1 &&
+        ((uintptr_t) w0 & 15) == 0 && ((uintptr_t) w1 & 15) == 0 && ((uintptr_t) x_q8_1 & 3) == 0) {
         if (try_launch_pair_mtile(t0, w0, y0, n_out0, t1, w1, y1, n_out1, x_q8_1, n_in, ncols, mtile_mode,
                                   (cudaStream_t) stream)) {
-            const cudaError_t e = cudaGetLastError();
-            if (e != cudaSuccess) {
-                basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
-                std::exit(1);
-            }
+            const cudaError_t e = cudaPeekAtLastError();
+            if (e != cudaSuccess) basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
             return;
         }
     }
