@@ -67,11 +67,11 @@ __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes
 #endif
 
 // A thread's activations for a chunk of up to 8 CT entries: per column tile ct and step j, the word of entry 8 ct + g it
-// gives the B fragment and the scales of entries 8 ct + 2 t and + 1 (0 past the chunk).
+// gives the B fragment and the packed half2 scales of entries 8 ct + 2 t and + 1 (0 past the chunk).
 template<int K, int CT>
 struct NvCols {
     uint32_t b[CT][kNvSteps<K>];
-    float d0[CT][kNvSteps<K>], d1[CT][kNvSteps<K>];
+    half2 d01[CT][kNvSteps<K>];
 };
 template<int K, bool GU, int CT>
 __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1* __restrict__ xq, const int32_t* __restrict__ ent, int e,
@@ -81,6 +81,7 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
     };
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
+        if (8 * ct >= ne) break;
         const int cg = 8 * ct + g, c0 = 8 * ct + 2 * t, c1 = c0 + 1;
         const uint32_t* xg = cg < ne ? entry(cg) : nullptr;
         const uint32_t* x0 = c0 < ne ? entry(c0) : nullptr;
@@ -89,8 +90,9 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
         for (int j = 0; j < kNvSteps<K>; ++j) {
             const int kk = wp + 8 * j, yb = kk >> 1, a_off = 1 + 4 * ((kk & 3) & 1) + t;
             x.b[ct][j] = xg ? __ldg(xg + 9 * yb + a_off) : 0u;
-            x.d0[ct][j] = x0 ? __low2float(*reinterpret_cast<const half2*>(x0 + 9 * yb)) : 0.0f;
-            x.d1[ct][j] = x1 ? __low2float(*reinterpret_cast<const half2*>(x1 + 9 * yb)) : 0.0f;
+            const __half h0 = x0 ? __low2half(*reinterpret_cast<const half2*>(x0 + 9 * yb)) : __short_as_half(0);
+            const __half h1 = x1 ? __low2half(*reinterpret_cast<const half2*>(x1 + 9 * yb)) : __short_as_half(0);
+            x.d01[ct][j] = __halves2half2(h0, h1);
         }
     }
 }
@@ -111,17 +113,58 @@ __device__ __forceinline__ void nv_tile_mma(const uint8_t* wra, const uint8_t* w
         const float d4a = nvfp4_scale_dev(ba->d[iqs]), d4b = nvfp4_scale_dev(bb->d[iqs]);
 #pragma unroll
         for (int ct = 0; ct < CU; ++ct) {
-            const float d8_0 = x.d0[ct][j], d8_1 = x.d1[ct][j];
+            const float2 d8 = __half22float2(x.d01[ct][j]);
             int si[4];
             mma_s8_k16(si, a0, a1, x.b[ct][j]);
-            acc[ct][s][0] += d8_0 * d4a * (float) si[0];
-            acc[ct][s][1] += d8_1 * d4a * (float) si[1];
-            acc[ct][s][2] += d8_0 * d4b * (float) si[2];
-            acc[ct][s][3] += d8_1 * d4b * (float) si[3];
+            acc[ct][s][0] += d8.x * d4a * (float) si[0];
+            acc[ct][s][1] += d8.y * d4a * (float) si[1];
+            acc[ct][s][2] += d8.x * d4b * (float) si[2];
+            acc[ct][s][3] += d8.y * d4b * (float) si[3];
         }
     }
 #else
     (void) wra; (void) wrb; (void) x; (void) wp; (void) t; (void) acc;
+#endif
+}
+
+// K = 512 (four steps per warp): fold pairs (j = 0, 2) and (j = 1, 3) directly into two accumulators per column tile,
+// matching acc[0]+acc[2] and acc[1]+acc[3] in row_dot_sub8's tree order with half the accumulator registers.
+template<int CU, int CT>
+__device__ __forceinline__ void nv_tile_mma_k512(const uint8_t* wra, const uint8_t* wrb, const NvCols<512, CT>& x, int wp, int t,
+                                                 float (&u01)[CT][2][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int kk = wp + 8 * j;
+        const int kbx = kk >> 2, iqs = kk & 3;
+        const block_nvfp4* ba = (const block_nvfp4*) wra + kbx;
+        const block_nvfp4* bb = (const block_nvfp4*) wrb + kbx;
+        const uint32_t a0 = nvfp4_frag_s8(ba, iqs, t), a1 = nvfp4_frag_s8(bb, iqs, t);
+        const float d4a = nvfp4_scale_dev(ba->d[iqs]), d4b = nvfp4_scale_dev(bb->d[iqs]);
+#pragma unroll
+        for (int ct = 0; ct < CU; ++ct) {
+            const float2 d8 = __half22float2(x.d01[ct][j]);
+            int si[4];
+            mma_s8_k16(si, a0, a1, x.b[ct][j]);
+            const float t0 = d8.x * d4a * (float) si[0];
+            const float t1 = d8.y * d4a * (float) si[1];
+            const float t2 = d8.x * d4b * (float) si[2];
+            const float t3 = d8.y * d4b * (float) si[3];
+            if (j < 2) {
+                u01[ct][j][0] = __fadd_rn(0.0f, t0);
+                u01[ct][j][1] = __fadd_rn(0.0f, t1);
+                u01[ct][j][2] = __fadd_rn(0.0f, t2);
+                u01[ct][j][3] = __fadd_rn(0.0f, t3);
+            } else {
+                u01[ct][j - 2][0] = __fadd_rn(u01[ct][j - 2][0], __fadd_rn(0.0f, t0));
+                u01[ct][j - 2][1] = __fadd_rn(u01[ct][j - 2][1], __fadd_rn(0.0f, t1));
+                u01[ct][j - 2][2] = __fadd_rn(u01[ct][j - 2][2], __fadd_rn(0.0f, t2));
+                u01[ct][j - 2][3] = __fadd_rn(u01[ct][j - 2][3], __fadd_rn(0.0f, t3));
+            }
+        }
+    }
+#else
+    (void) wra; (void) wrb; (void) x; (void) wp; (void) t; (void) u01;
 #endif
 }
 
@@ -285,18 +328,24 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     constexpr int RB = kNvRowBytes<TY, K>, TB = kNvTileBytes<TY, K>, NS = kNvStages<GU>;
     if constexpr (!DEP) pdl_launch_dependents();
     constexpr int C = 8 * CT;
-    __shared__ int s_pre[kNvMaxGroups + 1];   // the work items before each group: nx a chunk of C entries
+    __shared__ int s_pre[kNvMaxGroups + 1];        // the work items before each coalesced group: nx a chunk of C entries
+    __shared__ uint16_t s_ug[kNvMaxGroups + 1];    // first raw group index of each coalesced run (s_ug[nu] = ng)
     __shared__ int s_wsum[8];
     __shared__ __align__(8) unsigned long long bar[NS];
     const int ng = *n_groups;
     const int nx = (GU ? 2 * (int) L.n_ff : (int) L.n_embd) / kNvSubRows;
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    {   // the exclusive prefix of the groups' items, chunked at 256 threads per pass
-        if (tid == 0) s_pre[0] = 0;
+    int nu = 0;
+    {   // coalesce adjacent runs sharing grp_ptr (plans split experts at kGroupMaxEntries) so chunks use all C columns
         int carry = 0;
         for (int base = 0; base < ng; base += 256) {
             const int gi = base + tid;
-            int v = gi < ng ? (grp_start[gi + 1] - grp_start[gi] + C - 1) / C * nx : 0;
+            int is_h = 0;
+            if (gi < ng) {
+                const unsigned long long p = __ldg(grp_ptr + gi);
+                is_h = (gi == 0 || p != __ldg(grp_ptr + gi - 1)) ? 1 : 0;
+            }
+            int v = is_h;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
                 const int u = __shfl_up_sync(0xffffffffu, v, o);
@@ -306,25 +355,50 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
             __syncthreads();
             int before = carry;
             for (int w = 0; w < wp; ++w) before += s_wsum[w];
-            if (gi < ng) s_pre[gi + 1] = before + v;
+            if (is_h) s_ug[before + v - 1] = (uint16_t) gi;
             for (int w = 0; w < 8; ++w) carry += s_wsum[w];
             __syncthreads();
         }
-        if (ng == 0) __syncthreads();
+        nu = carry;
+        if (tid == 0) {
+            s_ug[nu] = (uint16_t) ng;
+            s_pre[0] = 0;
+        }
+        __syncthreads();
     }
-    const int total = s_pre[ng];
+    {   // the exclusive prefix of the coalesced groups' items, chunked at 256 threads per pass
+        int carry = 0;
+        for (int base = 0; base < nu; base += 256) {
+            const int ui = base + tid;
+            int v = ui < nu ? (grp_start[s_ug[ui + 1]] - grp_start[s_ug[ui]] + C - 1) / C * nx : 0;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int u = __shfl_up_sync(0xffffffffu, v, o);
+                if (lane >= o) v += u;
+            }
+            if (lane == 31) s_wsum[wp] = v;
+            __syncthreads();
+            int before = carry;
+            for (int w = 0; w < wp; ++w) before += s_wsum[w];
+            if (ui < nu) s_pre[ui + 1] = before + v;
+            for (int w = 0; w < 8; ++w) carry += s_wsum[w];
+            __syncthreads();
+        }
+        if (nu == 0) __syncthreads();
+    }
+    const int total = s_pre[nu];
     const int per = (total + blocks - 1) / blocks;
     const int i0 = block * per, i1 = min(total, i0 + per);
     float* s_part = reinterpret_cast<float*>(smem + NS * TB);
-    // item i: its group (searched on from `gi`), the chunk's first entry and the tile's first row
-    const auto locate = [&](int i, int& gi, int& e, int& row0) {
-        while (i >= s_pre[gi + 1]) ++gi;
-        const int u = i - s_pre[gi], c = u / nx;
-        e = grp_start[gi] + c * C;
+    // item i: its coalesced group (searched on from `ui`), the chunk's first entry and the tile's first row
+    const auto locate = [&](int i, int& ui, int& e, int& row0) {
+        while (i >= s_pre[ui + 1]) ++ui;
+        const int u = i - s_pre[ui], c = u / nx;
+        e = grp_start[s_ug[ui]] + c * C;
         row0 = (u - c * nx) * kNvSubRows;
     };
-    const auto src = [&](int gi, int row0) {
-        const uint8_t* blob = (const uint8_t*) grp_ptr[gi];
+    const auto src = [&](int ui, int row0) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[s_ug[ui]];
         if constexpr (GU) {
             const bool is_up = row0 >= (int) L.n_ff;
             return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row0 - (int) L.n_ff : row0) * L.gu_row;
@@ -332,15 +406,15 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
             return blob + L.down_off + (size_t) row0 * L.d_row;
         }
     };
-    int ahead_g = 0;   // the search position of the items requested ahead
+    int ahead_u = 0;   // the search position of the items requested ahead
     const auto request = [&](int i, int slot) {   // thread 0: item i's tile into `slot`, the one after it into L2
         int e_a, r_a;
-        locate(i, ahead_g, e_a, r_a);
-        tile_load(smem + slot * TB, &bar[slot], src(ahead_g, r_a), (unsigned) TB);
+        locate(i, ahead_u, e_a, r_a);
+        tile_load(smem + slot * TB, &bar[slot], src(ahead_u, r_a), (unsigned) TB);
         if (i + 1 < i1) {
-            int gj = ahead_g;
-            locate(i + 1, gj, e_a, r_a);
-            tile_prefetch(src(gj, r_a), (unsigned) TB);
+            int uj = ahead_u;
+            locate(i + 1, uj, e_a, r_a);
+            tile_prefetch(src(uj, r_a), (unsigned) TB);
         }
     };
     if (tid == 0 && i0 < i1) {
@@ -356,15 +430,15 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     __syncthreads();   // the barriers' init seen
     constexpr bool kInt8 = TY == 40 && (GU || K == 512);   // NVFP4 gate/up and kA3b down: v1's exact sub-block dots
     std::conditional_t<kInt8, NvCols<K, CT>, MxCols<K, CT>> x;
-    int held_e = -1, gi = 0;
+    int held_e = -1, ui = 0;
     for (int i = i0, k = 0; i < i1; ++i, ++k) {
         int e, row0;
-        locate(i, gi, e, row0);
+        locate(i, ui, e, row0);
         const bool is_up = GU && row0 >= (int) L.n_ff;
         const int r0 = is_up ? row0 - (int) L.n_ff : row0;
         float* dst = is_up ? out1 : out0;
-        const float sc = TY == 40 ? nvfp4_tail((const void*) grp_ptr[gi], L)[GU ? (is_up ? 1 : 0) : 2] : 1.0f;
-        const int ne = min(C, grp_start[gi + 1] - e);
+        const float sc = TY == 40 ? nvfp4_tail((const void*) grp_ptr[s_ug[ui]], L)[GU ? (is_up ? 1 : 0) : 2] : 1.0f;
+        const int ne = min(C, grp_start[s_ug[ui + 1]] - e);
         if (held_e != e) {   // entries are each one group's, so the first entry names the chunk
             if constexpr (kInt8) nv_cols_load<K, GU, CT>(x, xq, ent, e, ne, wp, g, t);
             else mx_cols_load<TY, K, GU, CT>(x, xq, ent, e, ne, wp, g, t);
@@ -374,25 +448,47 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
         const uint8_t* wra = tile + (size_t) g * RB;
         const uint8_t* wrb = wra + 8 * RB;
         gu_mb_wait(&bar[k % NS], (unsigned) (k / NS) & 1u);
-        float acc[CT][4][4] = {};
-        if constexpr (kInt8) {
-            if (CT == 1 || ne <= 8) nv_tile_mma<K, 1, CT>(wra, wrb, x, wp, t, acc);
-            else nv_tile_mma<K, CT, CT>(wra, wrb, x, wp, t, acc);
+        if constexpr (kInt8 && K == 512) {
+            float u01[CT][2][4];
+            if (CT == 1 || ne <= 8) nv_tile_mma_k512<1, CT>(wra, wrb, x, wp, t, u01);
+            else if constexpr (CT == 2) nv_tile_mma_k512<2, CT>(wra, wrb, x, wp, t, u01);
+            else {
+                if (ne <= 16) nv_tile_mma_k512<2, CT>(wra, wrb, x, wp, t, u01);
+                else nv_tile_mma_k512<CT, CT>(wra, wrb, x, wp, t, u01);
+            }
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                if (8 * ct >= ne) break;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int col = 8 * ct + 2 * t + (q & 1);
+                    if (col < ne) {
+                        const int row = 8 * (q >> 1) + g;
+                        s_part[(col * kNvSubRows + row) * 9 + wp] = __fadd_rn(u01[ct][0][q], u01[ct][1][q]);
+                    }
+                }
+            }
         } else {
-            if (CT == 1 || ne <= 8) mx_tile_mma<TY, K, 1, CT>(wra, wrb, x, wp, t, acc);
-            else mx_tile_mma<TY, K, CT, CT>(wra, wrb, x, wp, t, acc);
-        }
+            float acc[CT][4][4] = {};
+            if constexpr (kInt8) {
+                if (CT == 1 || ne <= 8) nv_tile_mma<K, 1, CT>(wra, wrb, x, wp, t, acc);
+                else nv_tile_mma<K, CT, CT>(wra, wrb, x, wp, t, acc);
+            } else {
+                if (CT == 1 || ne <= 8) mx_tile_mma<TY, K, 1, CT>(wra, wrb, x, wp, t, acc);
+                else mx_tile_mma<TY, K, CT, CT>(wra, wrb, x, wp, t, acc);
+            }
 #pragma unroll
-        for (int ct = 0; ct < CT; ++ct) {
-            if (8 * ct >= ne) break;
+            for (int ct = 0; ct < CT; ++ct) {
+                if (8 * ct >= ne) break;
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const int col = 8 * ct + 2 * t + (q & 1);
-                if (col < ne) {
-                    const int row = 8 * (q >> 1) + g;
-                    const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
-                    const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
-                    s_part[(col * kNvSubRows + row) * 9 + wp] = __fadd_rn(u0, u1);
+                for (int q = 0; q < 4; ++q) {
+                    const int col = 8 * ct + 2 * t + (q & 1);
+                    if (col < ne) {
+                        const int row = 8 * (q >> 1) + g;
+                        const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
+                        const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
+                        s_part[(col * kNvSubRows + row) * 9 + wp] = __fadd_rn(u0, u1);
+                    }
                 }
             }
         }

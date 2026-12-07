@@ -806,6 +806,38 @@ int main(int argc, char** argv) {
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(40, 40, 2560, 640, s, rng);
     for (const int t : {1, 8, 36, 48}) check(40, 40, 2048, 512, s, rng, t);   // kA3b NVFP4 streaming TMA+MMA & v1 parity
+    {   // adjacent duplicate grp_ptr runs (split at 8 entries) must match both v1 and unsplit groups bitwise
+        Setup S(40, 40, 2048, 512, 64, 8, 32, rng, s);
+        const std::vector<int> counts = {64, 32, 24, 17, 16, 15, 9, 8, 7, 1};
+        std::vector<int> s_blob, s_sz, u_blob, u_sz;
+        std::vector<int32_t> tk_v, ds_v;
+        std::uniform_int_distribution<int> tk_d(0, 63);
+        int pos = 0;
+        for (size_t u = 0; u < counts.size(); ++u) {
+            const int cnt = counts[u];
+            u_blob.push_back((int) u);
+            u_sz.push_back(cnt);
+            for (int done = 0; done < cnt; done += 8) {
+                s_blob.push_back((int) u);
+                s_sz.push_back(std::min(8, cnt - done));
+            }
+            for (int j = 0; j < cnt; ++j) { tk_v.push_back(tk_d(rng)); ds_v.push_back(pos++); }
+        }
+        std::shuffle(ds_v.begin(), ds_v.end(), rng);
+        S.plan_exact(s_blob, s_sz, tk_v, ds_v, 0);
+        const auto ref_v1 = S.result(true, 0, 0xA5, s);
+        const auto got_split = S.result(false, 0, 0x5A, s);
+        S.plan_exact(u_blob, u_sz, tk_v, ds_v, 0);
+        const auto got_unsplit = S.result(false, 0, 0x3C, s);
+        size_t d_v1 = 0, d_un = 0;
+        for (size_t i = 0; i < ref_v1.size(); ++i) {
+            d_v1 += ref_v1[i] != got_split[i];
+            d_un += got_unsplit[i] != got_split[i];
+        }
+        std::printf("NVFP4 2048x512 split-8 coalesce (T=64, %d entries): vs v1 %zu diffs, vs unsplit %zu diffs: %s\n",
+                    pos, d_v1, d_un, (d_v1 == 0 && d_un == 0) ? "PASS" : "FAIL");
+        if (d_v1 || d_un) ++g_fail;
+    }
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
     check(21, 23, 2560, 768, s, rng);

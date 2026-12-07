@@ -3370,14 +3370,14 @@ int sm_count() {
 }
 
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
-template<int TY, int K_GU, int K_DN, int CT>
+template<int TY, int K_GU, int K_DN, int CT_GU, int CT_DN = CT_GU>
 bool stream_smem_one() {
-    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, K_GU, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, K_GU, true, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, K_DN, true, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, K_DN, false, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, K_DN, false, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, K_DN, false, CT>) == cudaSuccess;
+    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, K_GU, CT_GU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, K_GU, true, CT_GU>) == cudaSuccess &&
+           cudaFuncSetAttribute(native_down_stream_kernel<TY, K_DN, true, CT_DN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, K_DN, false, CT_DN>) == cudaSuccess &&
+           cudaFuncSetAttribute(native_down_stream_kernel<TY, K_DN, false, CT_DN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, K_DN, false, CT_DN>) == cudaSuccess;
 }
 void stream_smem() {
     static bool set[64] = {};
@@ -3385,7 +3385,7 @@ void stream_smem() {
     cudaGetDevice(&dev);
     if (set[dev]) return;
     set[dev] = stream_smem_one<40, 2304, 1152, 1>() && stream_smem_one<40, 2304, 1152, 2>() &&
-               stream_smem_one<40, 2048, 512, 1>() && stream_smem_one<40, 2048, 512, 2>() &&
+               stream_smem_one<40, 2048, 512, 1>() && stream_smem_one<40, 2048, 512, 2, 3>() &&
                stream_smem_one<46, 2304, 1152, 1>() && stream_smem_one<46, 2304, 1152, 2>();
 }
 
@@ -3417,6 +3417,7 @@ template<int TY, int K>
 void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
     if (cap_entries < kStreamWide) launch_down_stream<TY, K, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else if constexpr (TY == 40 && K == 512) launch_down_stream<TY, K, 3>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else launch_down_stream<TY, K, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 }  // namespace
