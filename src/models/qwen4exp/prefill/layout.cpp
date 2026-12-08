@@ -19,6 +19,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -187,8 +188,11 @@ bool fp4_every_layer() {
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
+    const bool p1_t6144 =
+        basalt::core::exp_flag("prefill_fp4_t6144", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+    const int64_t min_t = p1_t6144 ? FP4_MIN_TOKENS : std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
     return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
-           (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
+           (int64_t) T >= min_t;
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by

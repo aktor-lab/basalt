@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/diag.hpp"
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -128,8 +129,24 @@ struct Prefill::Run::Chunk {
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
+    bool all_resident_chunk() const {
+        if (!m.host_res || !m.cache) return false;
+        const int64_t E = m.g->n_expert;
+        for (int64_t l = LB; l < LE; ++l) {
+            const int32_t* row = m.host_res + (size_t) l * (size_t) E;
+            for (int64_t e = 0; e < E; ++e)
+                if (row[e] < 0) return false;
+        }
+        return true;
+    }
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool p1_t6144 =
+        basalt::core::exp_flag("prefill_fp4_t6144", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+    const bool stream_all =
+        m.src != nullptr &&
+        ((m.ring > STAGE && T >= stream_all_min()) ||
+         (p1_t6144 && all_resident_chunk() && fp4_every_layer() && T >= FP4_MIN_TOKENS &&
+          fp4_fused_layout((size_t) m.T, true)));
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;

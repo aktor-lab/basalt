@@ -135,12 +135,39 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
     return ok;
 }
 
+void QfnEngine::free_own_all() {
+    for (PfPart& p : pf_parts) {
+        if (p.own == nullptr) continue;
+        const basalt::core::OnDevice on(p.dev);
+        (void) cudaDeviceSynchronize();
+        (void) cudaFree(p.own);
+        p.own = nullptr;
+        p.own_bytes = 0;
+        p.own_now = false;
+        p.first_now = -1;
+    }
+}
+
+uint64_t QfnEngine::own_cached_bytes() const {
+    uint64_t total = 0;
+    for (const PfPart& p : pf_parts) total += p.own_bytes;
+    return total;
+}
+
 QfnEngine::~QfnEngine() {
     if (ba_job) { ba_thr.join(); ba_job = false; }
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        if (df2_prompt_tap_ != nullptr) {
+            if (df2_prompt_pinned_) cudaFreeHost(df2_prompt_host_);
+            else cudaFree(df2_prompt_tap_);
+            df2_prompt_tap_ = nullptr;
+            df2_prompt_host_ = nullptr;
+            df2_prompt_cap_ = 0;
+            df2_prompt_pinned_ = false;
+        }
         if (df2_tap_done_ != nullptr) { cudaEventDestroy(df2_tap_done_); df2_tap_done_ = nullptr; }
         if (df2_stream_ != nullptr) { cudaStreamDestroy(df2_stream_); df2_stream_ = nullptr; }
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }

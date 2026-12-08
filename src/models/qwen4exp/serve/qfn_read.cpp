@@ -154,30 +154,44 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // `--exp beside_loan=1`: a read beside the decoding slots lends cache slots even when the card has room for its
     // buffers of its own, so the two ways are measured on one binary
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
+    const bool own_vram =
+        basalt::core::exp_flag("prefill_own_vram", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
     for (PfPart& p : rt_.pf_parts) {
         if (p.first < 0) continue;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
-        // A read beside the decoding slots lends nothing when the card has room for its buffers of its own: its
-        // layout then sits outside the cache, so no expert leaves its slot and every window computes it where it
-        // lies.  (The loan's guard, `move_routed_below`, needs the adaptive tier's usage table, which does not exist
-        // when every expert is resident - the same case in which the card has room.)  One prompt path only: with
-        // stages the read is exclusive and lends as idle.
-        if (!keep_loan && beside_ && rt_.pf_parts.size() == 1) {
+        // Single-GPU own-VRAM prefill: when the card has room for its own prompt buffers above reserve + headroom,
+        // keep them outside the expert cache so no resident experts are evicted, re-streamed, or refilled per prompt.
+        if (!keep_loan && (beside_ || own_vram) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
-            // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
-            const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+            int64_t layout_chunk = (own_vram && !beside_ && tokens <= cap && fixed_chunk <= 0) ? cap : want;
+            uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, layout_chunk);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
             const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            if (p.own_bytes < need && layout_chunk != want) {
+                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                if (!mem_read) (void) cudaGetLastError();
+                const uint64_t avail = mem_read ? (uint64_t) free_b + p.own_bytes : 0;
+                if (!own_buffers_fit(avail, own_floor, need)) {
+                    layout_chunk = want;
+                    need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+                    mem_read = false;
+                }
+            }
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
-            if (p.own != nullptr && p.own_bytes < need) free_own(p);
+            if (p.own != nullptr && p.own_bytes < need) {
+                free_own(p);
+                mem_read = false;
+            }
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
-                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
-                if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
+                if (!mem_read) {
+                    mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                    if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
+                }
                 const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
                 bool kept = false;
                 if (room) {
@@ -187,9 +201,8 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 if (kept) {
                     p.own = ptr;
                     p.own_bytes = need;
-                    basalt::log::info("basalt batch", "a read beside the decoding slots keeps its buffers in %.2f "
-                                         "GiB of memory of its own and lends no cache slot",
-                                      (double) need / 1073741824.0);
+                    basalt::log::info("basalt batch", "prefill keeps its own buffers (%.2f GiB, chunk %lld) and lends no cache slot",
+                                      (double) need / 1073741824.0, (long long) layout_chunk);
                 }
             }
             if (p.own != nullptr) {   // the region holds this chunk: the layout sits on it
@@ -201,11 +214,12 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
-                    if (!p.sp->relayout(want, p.own, need, e)) {
+                const int ring_layout = (int) basalt::prefill::Prefill::ring_slots_for(layout_chunk);
+                if (!p.own_now || layout_chunk != p.sp->chunk() || p.sp->ring_depth() != ring_layout) {
+                    if (!p.sp->relayout(layout_chunk, p.own, p.own_bytes, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
-                        basalt::log::warn("basalt batch", "a read beside the decoding slots cannot lay its buffers "
-                                             "out in memory of its own (%s): lending cache slots", e.c_str());
+                        basalt::log::warn("basalt batch", "prefill cannot lay its buffers out in memory of its own (%s): lending cache slots",
+                                          e.c_str());
                         free_own(p);
                         e.clear();
                     } else {
@@ -221,9 +235,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
             if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-            basalt::log::info("basalt batch", "a read beside the decoding slots lends cache slots for a part of "
-                                 "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
-                                 "of it stays free",
+            basalt::log::info("basalt batch", "prefill lends cache slots for a part of %lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB of it stays free",
                               (long long) tokens, (long long) want, (double) need / 1073741824.0,
                               (double) free_b / 1073741824.0, (double) own_floor / 1073741824.0);
         }
@@ -278,22 +290,29 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     progress_ = progress;
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     const bool df2 = rt_.df2_on;
+    const bool persist_tap =
+        df2 && basalt::core::exp_flag("prefill_df2_tap_persist", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
     const int64_t keep_a = df2 ? std::max<int64_t>(a0, b0 - rt_.df2_w.ring_cells()) : b0;
-    uint16_t* df2_tap = nullptr;
-    void* df2_host = nullptr;
-    int64_t df2_cap = 0;
-    bool df2_pinned = false;
+    uint16_t* local_tap = nullptr;
+    void* local_host = nullptr;
+    int64_t local_cap = 0;
+    bool local_pinned = false;
+    uint16_t*& df2_tap = persist_tap ? rt_.df2_prompt_tap_ : local_tap;
+    void*& df2_host = persist_tap ? rt_.df2_prompt_host_ : local_host;
+    int64_t& df2_cap = persist_tap ? rt_.df2_prompt_cap_ : local_cap;
+    bool& df2_pinned = persist_tap ? rt_.df2_prompt_pinned_ : local_pinned;
     std::string df2_err;
     struct Df2Guard {
         basalt::prefill::Prefill& head;
         uint16_t*& tap;
         void*& host;
         bool& pinned;
+        bool keep;
         ~Df2Guard() {
             head.on_chunk = nullptr;
             head.on_tap = nullptr;
             head.tap_mask = 0;
-            if (tap != nullptr) {
+            if (!keep && tap != nullptr) {
                 const basalt::core::OnDevice on0(0);
                 if (pinned) cudaFreeHost(host);
                 else cudaFree(tap);
@@ -301,7 +320,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
                 host = nullptr;
             }
         }
-    } df2_guard{head, df2_tap, df2_host, df2_pinned};
+    } df2_guard{head, df2_tap, df2_host, df2_pinned, persist_tap};
     if (df2) {
         const auto& taps = rt_.df2_w.tap_layers();
         head.tap_mask = rt_.df2_w.tap_mask();
@@ -401,8 +420,12 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
 
 bool QfnRead::finish(std::string& e) {
     if (!refill(e)) return false;
-    // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
-    for (PfPart& p : rt_.pf_parts) free_own(p);
+    // Keep p.own persistent across prompts when prefill_own_vram is active; elastic KV / VRAM shrink frees it on demand.
+    const bool keep_own =
+        basalt::core::exp_flag("prefill_own_vram", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+    if (!keep_own) {
+        for (PfPart& p : rt_.pf_parts) free_own(p);
+    }
     return true;
 }
 

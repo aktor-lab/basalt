@@ -141,7 +141,8 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
 int64_t QfnEngine::room_above_reserve() const {
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    return std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
+    const int64_t reclaimable = reading_.empty() ? (int64_t) own_cached_bytes() : 0;
+    return std::max<int64_t>(0, (int64_t) free_b + reclaimable - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {

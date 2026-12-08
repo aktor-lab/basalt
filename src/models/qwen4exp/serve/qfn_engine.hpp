@@ -448,6 +448,8 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
+    void free_own_all();
+    uint64_t own_cached_bytes() const;
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
@@ -503,6 +505,10 @@ private:
     // ---- DFlash 2 drafter state (per-slot KV rings + batch block drafter + non-blocking stream)
     cudaStream_t df2_stream_{};
     cudaEvent_t df2_tap_done_{};
+    uint16_t* df2_prompt_tap_{};
+    void* df2_prompt_host_{};
+    int64_t df2_prompt_cap_{};
+    bool df2_prompt_pinned_{};
     bool df2_tap_armed_{};
     bool df2_tap_unsynced_{};
     bool df2_defer_pending_{};

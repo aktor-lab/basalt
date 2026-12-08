@@ -2,6 +2,7 @@
 // belong to, and the checks that run in place of serving.
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_q4.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
@@ -74,6 +75,30 @@ int QfnEngine::init_slots() {
         if (n_slots > 1 && !df2_batch.init(&df2_w, n_slots, ver.max_t(), err)) {
             basalt::log::error("basalt serve", "%s", err.c_str());
             return 1;
+        }
+        const bool persist_tap =
+            basalt::core::exp_flag("prefill_df2_tap_persist", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+        if (persist_tap && df2_prompt_tap_ == nullptr) {
+            const int64_t cap_rows = df2_w.ring_cells();
+            const size_t bytes = (size_t) cap_rows * kQ4Df2Targets * kQ4Df2Width * sizeof(uint16_t);
+            if (cudaMalloc((void**) &df2_prompt_tap_, bytes) == cudaSuccess) {
+                df2_prompt_cap_ = cap_rows;
+                df2_prompt_pinned_ = false;
+            } else {
+                (void) cudaGetLastError();
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                    df2_prompt_host_ = hp;
+                    df2_prompt_tap_ = static_cast<uint16_t*>(dp);
+                    df2_prompt_cap_ = cap_rows;
+                    df2_prompt_pinned_ = true;
+                } else {
+                    if (hp) cudaFreeHost(hp);
+                    (void) cudaGetLastError();
+                }
+            }
         }
     }
     // the real MTP / the block drafter / the NVFP4 DFlash 2 engine drafts in the batch windows (a draft K/V per slot)

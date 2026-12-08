@@ -114,6 +114,10 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
+    if ((int64_t) free_b < want_free && reading_.empty() && own_cached_bytes() > 0) {
+        free_own_all();
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+    }
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),

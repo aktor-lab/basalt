@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 
@@ -24,14 +25,17 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
     fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs);
     const auto& f = lay.fmt[(size_t) l];
-    const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
+    const bool p1_batch256 =
+        basalt::core::exp_flag("prefill_fp4_batch256", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+    const int max_batch = p1_batch256 ? fp4::kMaxBatch : 128;
+    const size_t per = (size_t) std::min<int>(max_batch, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
     for (int32_t e = 0; e < E;) {
         fp4::Batch b;
         const int32_t e0 = e;
         const size_t k0 = k;
-        for (; e < E && e - e0 < fp4::kMaxBatch; ++e) {
+        for (; e < E && e - e0 < max_batch; ++e) {
             if (k < kend && seq[k].e == e) {
                 if (k - k0 == per) break;
                 b.blob[e - e0] = m.stage_dev[k % (size_t) m.ring];
@@ -54,7 +58,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.a4x = fp.a4x;
         b.gsx = fp.gsx;
         b.tokens = T;
-        b.total_rows = T * K;
+        b.total_rows = p1_batch256 ? std::min<int64_t>(T * K, (int64_t) b.n * T) : T * K;
         b.down_off = f.down_off;
         b.tail_off = f.bytes - f.tail;
         b.h_bf16 = reinterpret_cast<uint16_t*>(m.H);
