@@ -7,6 +7,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -25,7 +26,9 @@ constexpr int S = 128, HK = 16;
 // the value-head counts this file runs, and the qkv channels they give
 template <int HV> __host__ __device__ constexpr int conv_channels() { return 2 * HK * S + HV * S; }
 constexpr int CK = 16;     // tokens per chunk
+#if !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121)
 constexpr int DV = 64;     // value columns per recurrence block
+#endif
 constexpr int NTH = 256;   // threads of both kernels
 constexpr float kLog2E = 1.4426950408889634f;
 
@@ -47,7 +50,9 @@ static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes"
 
 __host__ __device__ constexpr int vector_index(int row, int col) { return row * S + (col ^ (row * 8)); }
 __host__ __device__ constexpr int square_index(int row, int col) { return row * CK + (col ^ (((row >> 1) & 3) * 4)); }
+#if !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121)
 __device__ __forceinline__ int value_index(int row, int col) { return row * DV + (col ^ ((row & 3) * 8)); }
+#endif
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
@@ -227,6 +232,21 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const In* __restric
     gdn_prepare<In, HV>(blockIdx.x, h, gate, beta, eps, T, qk_out, ctl_out);
 }
 
+// A operand of the TF32 MMA from the BF16 rows (exact widening)
+__device__ __forceinline__ void load_tf32_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
+    unsigned lo, hi;
+    ldsm_x2(lo, hi, smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k)));
+    a[0] = lo << 16; a[2] = lo & 0xffff0000u;
+    a[1] = hi << 16; a[3] = hi & 0xffff0000u;
+}
+__device__ __forceinline__ void load_bf16_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
+    ldsm_x4(a[0], a[1], a[2], a[3], smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
+}
+__device__ __forceinline__ void load_bf16_at(const __nv_bfloat16* p, int key, int lane, unsigned (&a)[4]) {
+    ldsm_x4_t(a[0], a[1], a[2], a[3], smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
+}
+
+#if !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121)
 template <class In> struct alignas(256) Stage {
     QkChunk qk;
     Control control;
@@ -260,19 +280,6 @@ __device__ __forceinline__ void load_stage(Stage<In>& st, const In* __restrict__
     cp_commit();
 }
 
-// A operand of the TF32 MMA from the BF16 rows (exact widening)
-__device__ __forceinline__ void load_tf32_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
-    unsigned lo, hi;
-    ldsm_x2(lo, hi, smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k)));
-    a[0] = lo << 16; a[2] = lo & 0xffff0000u;
-    a[1] = hi << 16; a[3] = hi & 0xffff0000u;
-}
-__device__ __forceinline__ void load_bf16_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
-    ldsm_x4(a[0], a[1], a[2], a[3], smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
-}
-__device__ __forceinline__ void load_bf16_at(const __nv_bfloat16* p, int key, int lane, unsigned (&a)[4]) {
-    ldsm_x4_t(a[0], a[1], a[2], a[3], smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
-}
 // acc += M[16 x 16] (square layout) x delta[16 x 8 columns of tile n]
 __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* m, const float* delta, int n, int lane) {
     const int g = lane / 4, t = lane & 3;
@@ -399,6 +406,170 @@ __global__ void __launch_bounds__(NTH, 2) gdn_chunk_kernel(float* __restrict__ s
     extern __shared__ __align__(256) unsigned char backing[];
     gdn_chunk<In, HV>(blockIdx.x, state, h, qk, ctl, y, T, *reinterpret_cast<ChunkShared<In>*>(backing));
 }
+#else
+// Bijection on (r in 0..15, c in 0..7) -> 0..127 (512 B/warp).
+// Zero bank conflicts for float2 row writes, b0..b3 reads, matrix_delta reads, and db reads.
+__device__ __forceinline__ int wt_idx(int r, int c) {
+    return ((r >> 3) * 64) + ((r & 1) * 32) + ((((r >> 1) & 3) ^ ((r & 1) * 2)) * 8) + c;
+}
+__device__ __forceinline__ void st2_cs(float* p, float a, float b) {
+    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n" ::"l"(p), "f"(a), "f"(b));
+}
+__device__ __forceinline__ void matrix_delta_wt(float (&acc)[4], const float* m, const float* wd, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int k = 0; k < CK; k += 8) {
+        unsigned af[4];
+        ldsm_x4(af[0], af[1], af[2], af[3], smem_addr(m + square_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 4)));
+        mma_tf32(acc, af[0], af[1], af[2], af[3], __float_as_uint(wd[wt_idx(k + t, g)]),
+                 __float_as_uint(wd[wt_idx(k + t + 4, g)]));
+    }
+}
+
+template <class In, int DV_TILE> struct alignas(256) StageSm121 {
+    QkChunk qk;
+    Control control;
+    In value[CK * DV_TILE];
+};
+template <class In, int DV_TILE> struct ChunkSharedSm121 {
+    StageSm121<In, DV_TILE> stage[2];
+    float delta[(DV_TILE / 8) * 128];
+};
+
+template <class In, int HV, int DV_TILE>
+__device__ __forceinline__ void load_stage_sm121(StageSm121<In, DV_TILE>& st, const In* __restrict__ h,
+                                                 const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
+                                                 int head, int vstart, int chunk, int chunks, int T, int tid) {
+    constexpr int C = conv_channels<HV>();
+    constexpr int kNth = DV_TILE * 4;
+    const uint4* qs = reinterpret_cast<const uint4*>(qk + (int64_t) (head % HK) * chunks + chunk);
+    uint4* qd = reinterpret_cast<uint4*>(&st.qk);
+#pragma unroll
+    for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += kNth) cp16(qd + i, qs + i, 16);
+    const uint4* cs = reinterpret_cast<const uint4*>(ctl + (int64_t) head * chunks + chunk);
+    uint4* cd = reinterpret_cast<uint4*>(&st.control);
+#pragma unroll
+    for (int i = tid; i < (int) (sizeof(Control) / 16); i += kNth) cp16(cd + i, cs + i, 16);
+    const int row = tid / (DV_TILE / 4), col = (tid % (DV_TILE / 4)) * 4;
+    const int t = chunk * CK + row;
+    if constexpr (sizeof(In) == 4)
+        cp16(st.value + row * DV_TILE + col,
+             h + (int64_t) (t < T ? t : 0) * C + 2 * HK * S + head * S + vstart + col, t < T ? 16 : 0);
+    else
+        cp8(st.value + row * DV_TILE + col,
+            h + (int64_t) (t < T ? t : 0) * C + 2 * HK * S + head * S + vstart + col, t < T ? 8 : 0);
+    cp_commit();
+}
+
+// sm_121 GB10 (48 SMs, 99 KiB SMEM): eliminate 32 KiB snapshot via in-warp delta scratch reuse,
+// cut block barriers 4->2 per chunk, stream y writes (st.cs), and tile DV=32 (128 CTAs @ 3 CTAs/SM
+// for HV=32) or DV=64 (96 CTAs @ 2 CTAs/SM for HV=48) so all CTAs reside in a single wave.
+template <class In, int HV, int DV_TILE, int MIN_CTA>
+__global__ void __launch_bounds__(DV_TILE * 4, MIN_CTA) gdn_chunk_kernel(
+    float* __restrict__ state, const In* __restrict__ h,
+    const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
+    float* __restrict__ y, int T) {
+    static_assert(sizeof(ChunkSharedSm121<In, DV_TILE>) <= 49152, "sm_121 ChunkShared must fit <=48 KiB");
+    constexpr int MT = S / 16;
+    extern __shared__ __align__(256) unsigned char backing[];
+    auto& sm = *reinterpret_cast<ChunkSharedSm121<In, DV_TILE>*>(backing);
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int head = bid / (S / DV_TILE), vstart = (bid % (S / DV_TILE)) * DV_TILE;
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    float* wd = sm.delta + warp * 128;
+    float st[MT][4];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const int key = m * 16 + g, v = head * S + vstart + warp * 8 + t * 2;
+        const float2 a = *reinterpret_cast<const float2*>(state + key * rs + v);
+        const float2 b = *reinterpret_cast<const float2*>(state + (key + 8) * rs + v);
+        st[m][0] = a.x; st[m][1] = a.y; st[m][2] = b.x; st[m][3] = b.y;
+    }
+    load_stage_sm121<In, HV, DV_TILE>(sm.stage[0], h, qk, ctl, head, vstart, 0, chunks, T, tid);
+    if (chunks > 1) load_stage_sm121<In, HV, DV_TILE>(sm.stage[1], h, qk, ctl, head, vstart, 1, chunks, T, tid);
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (chunk + 1 < chunks) cp_wait<1>();
+        else cp_wait<0>();
+        __syncthreads();
+        const auto& sg = sm.stage[chunk & 1];
+        const Control& p = sg.control;
+        float hist[4] = {}, pred[4] = {};
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int k = m * 16;
+            unsigned ka0[4], ka1[4], qa[4];
+            load_tf32_a(sg.qk.k, k, lane, ka0);
+            load_tf32_a(sg.qk.k, k + 8, lane, ka1);
+            load_bf16_a(sg.qk.q, k, lane, qa);
+            *reinterpret_cast<float2*>(wd + wt_idx(g, 2 * t)) = make_float2(st[m][0], st[m][1]);
+            *reinterpret_cast<float2*>(wd + wt_idx(g + 8, 2 * t)) = make_float2(st[m][2], st[m][3]);
+            __syncwarp();
+            const float b0 = wd[wt_idx(2 * t, g)];
+            const float b1 = wd[wt_idx(2 * t + 1, g)];
+            const float b2 = wd[wt_idx(2 * t + 8, g)];
+            const float b3 = wd[wt_idx(2 * t + 9, g)];
+            __syncwarp();
+            mma_tf32(pred, ka0[0], ka0[1], ka0[2], ka0[3], __float_as_uint(b0), __float_as_uint(b1));
+            mma_tf32(pred, ka1[0], ka1[1], ka1[2], ka1[3], __float_as_uint(b2), __float_as_uint(b3));
+            mma_bf16(hist, qa[0], qa[1], qa[2], qa[3], pack_bf16x2(b0, b1), pack_bf16x2(b2, b3));
+        }
+        {
+            const int c_off = warp * 8 + t * 2;
+            const float2 v0 = ld2(sg.value + g * DV_TILE + c_off);
+            const float2 v1 = ld2(sg.value + (g + 8) * DV_TILE + c_off);
+            *reinterpret_cast<float2*>(wd + wt_idx(g, t * 2)) =
+                make_float2(v0.x - p.prefix[g] * pred[0], v0.y - p.prefix[g] * pred[1]);
+            *reinterpret_cast<float2*>(wd + wt_idx(g + 8, t * 2)) =
+                make_float2(v1.x - p.prefix[g + 8] * pred[2], v1.y - p.prefix[g + 8] * pred[3]);
+        }
+        __syncwarp();
+        {
+            float d[4] = {};
+            matrix_delta_wt(d, p.solve, wd, lane);
+            __syncwarp();
+            *reinterpret_cast<float2*>(wd + wt_idx(g, t * 2)) = make_float2(d[0], d[1]);
+            *reinterpret_cast<float2*>(wd + wt_idx(g + 8, t * 2)) = make_float2(d[2], d[3]);
+        }
+        __syncwarp();
+        {
+            hist[0] *= p.prefix[g]; hist[1] *= p.prefix[g];
+            hist[2] *= p.prefix[g + 8]; hist[3] *= p.prefix[g + 8];
+            matrix_delta_wt(hist, p.mqk, wd, lane);
+            const int t0 = chunk * CK + g;
+            float* o = y + ((int64_t) t0 * HV + head) * S + vstart + warp * 8 + t * 2;
+            if (t0 < T) st2_cs(o, hist[0] * scale, hist[1] * scale);
+            if (t0 + 8 < T) st2_cs(o + (int64_t) 8 * HV * S, hist[2] * scale, hist[3] * scale);
+        }
+        unsigned db[2];
+        {
+            db[0] = pack_bf16x2(p.suffix[2 * t] * wd[wt_idx(2 * t, g)],
+                                p.suffix[2 * t + 1] * wd[wt_idx(2 * t + 1, g)]);
+            db[1] = pack_bf16x2(p.suffix[2 * t + 8] * wd[wt_idx(2 * t + 8, g)],
+                                p.suffix[2 * t + 9] * wd[wt_idx(2 * t + 9, g)]);
+        }
+        const float decay = p.prefix[CK - 1];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            st[m][0] *= decay; st[m][1] *= decay; st[m][2] *= decay; st[m][3] *= decay;
+            unsigned af[4];
+            load_bf16_at(sg.qk.k, m * 16, lane, af);
+            mma_bf16(st[m], af[0], af[1], af[2], af[3], db[0], db[1]);
+        }
+        __syncthreads();
+        if (chunk + 2 < chunks) load_stage_sm121<In, HV, DV_TILE>(sm.stage[chunk & 1], h, qk, ctl, head, vstart, chunk + 2, chunks, T, tid);
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const int key = m * 16 + g, v = head * S + vstart + warp * 8 + t * 2;
+        *reinterpret_cast<float2*>(state + key * rs + v) = make_float2(st[m][0], st[m][1]);
+        *reinterpret_cast<float2*>(state + (key + 8) * rs + v) = make_float2(st[m][2], st[m][3]);
+    }
+}
+#endif
 
 // the output norm over a head's 128 columns, into the FP16 copy the out projection reads
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -617,6 +788,12 @@ void recurrence_impl(float* state, const In* h, const float* gate, const float* 
         QkChunk* qk = static_cast<QkChunk*>(work);
         Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
         gdn_prepare_kernel<In, HV><<<(unsigned) (HV * chunks), NTH, 0, s>>>(h, gate, beta, eps, (int) T, qk, ctl);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+        constexpr int kDv = (HV == 32) ? 32 : 64;
+        constexpr int kMinCta = (HV == 32) ? 3 : 2;
+        gdn_chunk_kernel<In, HV, kDv, kMinCta><<<HV * (S / kDv), kDv * 4, sizeof(ChunkSharedSm121<In, kDv>), s>>>(
+            state, h, qk, ctl, y, (int) T);
+#else
         // the shared-memory opt-in is per device (a layer split runs this on several, from different threads)
         static std::atomic<bool> attr[64];   // per In instance
         int dev = 0;
@@ -631,6 +808,7 @@ void recurrence_impl(float* state, const In* h, const float* gate, const float* 
             attr[dev].store(true, std::memory_order_release);
         }
         gdn_chunk_kernel<In, HV><<<HV * (S / DV), NTH, sizeof(ChunkShared<In>), s>>>(state, h, qk, ctl, y, (int) T);
+#endif
         if constexpr (sizeof(In) == 4)
             if (y16 || yn) gdn_out_norm_kernel<HV><<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, yn, act);
         if (y8)
