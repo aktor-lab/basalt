@@ -102,7 +102,8 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
         const basalt::kernels::PleWeights& pw = ss.ple.w;
         const int64_t HD = basalt::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
-        const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        const uint64_t ple_bytes = m.ple_region_bytes > 0 ? m.ple_region_bytes : m.region_bytes;
+        const int64_t SB = std::min<int64_t>(T, (int64_t) (ple_bytes / per_token));
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
             const int64_t nb = std::min(SB, T - s0);
             uint8_t* q = m.region;

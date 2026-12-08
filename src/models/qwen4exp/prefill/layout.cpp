@@ -298,13 +298,18 @@ bool Prefill::carve(size_t T, void* alloc) {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
+        const bool base_fp4_fz =
+            fp4_fz && (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s),
-                                          moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+        const uint64_t gdn_b = gdn_set_bytes(T);
+        const uint64_t qsa_b = qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s);
+        const uint64_t hc_b = hc_set_bytes(T);
+        const uint64_t region = std::max({gdn_b, qsa_b, moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_b});
+        const uint64_t base_region = std::max({gdn_b, qsa_b, moe_set_bytes(T, m.g->n_expert, fz, base_fp4_fz), hc_b});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
+        m.ple_region_bytes = std::min(region, base_region);
         {
             // the hyper-connection's rows are only live between one half's end and the next half's mix, when the
             // region holds no scratch, and the embedding rows before the first layer's: they sit at its start
