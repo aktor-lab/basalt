@@ -95,7 +95,9 @@ bool Prefill::Run::Chunk::ple_land() {
 }
 
 bool Prefill::Run::Chunk::ple_layer(int64_t l) {
-    if (l == 1 && ple_on && ple_batch) {
+    if (l != 1 || !ple_on) return true;
+    if (prefill_bf16_hc_on()) r_widen(m.Rb, T * D, m.cs);
+    if (ple_batch) {
         // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
         const auto tp = Clock::now();
@@ -129,7 +131,7 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
-    } else if (l == 1 && ple_on) {
+    } else {
         const auto tp = Clock::now();
         for (int64_t t = 0; t < T; ++t) {
             basalt::kernels::PleOut po;
@@ -138,11 +140,16 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             try {
                 basalt::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
                                            ss.ple.scratch, m.cs);
-            } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+            } catch (const std::exception& e) {
+                if (prefill_bf16_hc_on()) r_narrow(m.Rb, T * D, m.cs);
+                err = std::string("prefill PLE: ") + e.what();
+                return false;
+            }
             basalt::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
         }
         owner.stats_.ms_ple += ms_since(tp);
     }
+    if (prefill_bf16_hc_on()) r_narrow(m.Rb, T * D, m.cs);
     return true;
 }
 

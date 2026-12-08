@@ -35,4 +35,18 @@ void gdn_recurrence_bf16(float* state, const uint16_t* h, const float* gate, con
                          const float* gamma, float eps, void* work, float* y, int64_t T, void* stream, GdnGate act,
                          uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr, float* rowmax = nullptr, int v_heads = 48);
 
+/// Upstream fused-conv BF16 GDN prompt path: convolves qkv in-kernel, keeps state/history in FP32, outputs BF16 y
+/// and optionally writes ssm_out's INT8 activations directly into (yq, yq_scale).
+uint64_t gdn_work_bytes_fused(int64_t T, int v_heads = 48);
+void gdn_recurrence_f32_fused(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
+                              const float* beta, const float* z, const float* gamma, float eps, void* work, void* y,
+                              uint16_t* y16, int64_t T, void* stream, GdnGate act = GdnGate::Sigmoid, float* yn = nullptr,
+                              uint8_t* y8 = nullptr, float* y8_scale = nullptr, int v_heads = 48, int8_t* yq = nullptr,
+                              float* yq_scale = nullptr);
+void gdn_recurrence_bf16_fused(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
+                               const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y,
+                               int64_t T, void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
+                               float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
+void gdn_prompt_bf16_warm();
+
 }  // namespace basalt::kernels

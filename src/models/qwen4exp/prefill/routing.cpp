@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -21,10 +22,25 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
-        if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
+        if (prefill_bf16_hc_on()) {
+            if (!dense_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate16}, {"ffn_up.weight", wu, m.sup16}},
+                            err, i8::Epilogue::StoreBF16))
+                return false;
+            const bool direct_i8 = prefill_w8a8_on() && wd->native_data != nullptr &&
+                                   kernels::dequant_i8_supported(wd->native_type) &&
+                                   (wd->ne1 % 128) == 0 && (wd->ne0 % 128) == 0 && m.act_i8 != nullptr;
+            if (direct_i8) {
+                swiglu_pair_i8(m.sgate16, m.sup16, m.gemm.i8_plane(), T, m.cs, g.n_ff);
+                return dense_proj(m.gemm, v, nullptr, T, {{"ffn_down.weight", wd, m.bo16}}, err, i8::Epilogue::StoreBF16);
+            }
+            swiglu_pair_f16(m.sgate16, m.sup16, m.sh_h, T, g.n_ff, m.cs);
+            return dense_proj(m.gemm, v, m.sh_h, T, {{"ffn_down.weight", wd, m.bo16}}, err, i8::Epilogue::StoreBF16);
+        }
+        if (!dense_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
+                        err, i8::Epilogue::Store))
+            return false;
         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
-        return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
+        return dense_proj(m.gemm, v, m.sh_h, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::Store);
     }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),

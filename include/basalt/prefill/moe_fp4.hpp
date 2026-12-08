@@ -68,6 +68,7 @@ struct Product {
     const int32_t* tile_off = nullptr;
     float* dst = nullptr;
     uint16_t* dst_f16 = nullptr;   ///< optional fp16 output for FLAT (replaces dst)
+    uint16_t* dst_bf16 = nullptr;  ///< optional bf16 output for non-SWIGLU down (replaces dst)
     int64_t ld_dst = 0, max_rows = 0;
     bool swiglu = false;
     const int32_t* ids = nullptr;
@@ -109,6 +110,7 @@ struct Group {
     int64_t tokens = 0;
     size_t down_off = 0, tail_off = 0;      ///< the down matrix and the 16-byte scale tail inside a blob
     float *h = nullptr, *dm = nullptr;
+    uint16_t* dm16 = nullptr;               ///< optional BF16 down output (replaces dm)
     void* a4h = nullptr;                    ///< a run's H planes, token scales, tile table and relative bounds
     float* gsh = nullptr;
     int32_t *toh = nullptr, *rel = nullptr; ///< kMaxExperts + 1 entries each
@@ -144,6 +146,7 @@ struct Batch {
     void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
     float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)
+    uint16_t* dm16 = nullptr;               ///< optional [T * K][H] BF16 down output (replaces dm)
     int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's; ff 512 or 640 for the BF16 H)
 };
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.

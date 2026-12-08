@@ -369,6 +369,7 @@ struct GemmArgs {
     const int32_t* ids;       // GATHER: row -> token
     float* dst;
     uint16_t* dst_f16;
+    uint16_t* dst_bf16;
     int64_t ld_dst;
     size_t tail_off;          // SWIGLU: the blob's {s_gate, s_up, s_down, -}
     const uint8_t* base;      // FLAT: expert j's blob at base + j * stride (or blobs[j]), its blocks from blk_off
@@ -656,6 +657,13 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     *(float2*) (out + 8 * r) =
                         make_float2(swiglu_tail(__fmul_rn(acc[mt][r][2 * h], g), __fmul_rn(acc[mt][r + 2][2 * h], g), tail),
                                     swiglu_tail(__fmul_rn(acc[mt][r][2 * h + 1], g), __fmul_rn(acc[mt][r + 2][2 * h + 1], g), tail));
+            } else if (a.dst_bf16) {
+                uint16_t* out = a.dst_bf16 + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const __nv_bfloat162 bf2 = __floats2bfloat162_rn(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&bf2);
+                }
             } else {
                 float* out = a.dst + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
 #pragma unroll
@@ -1026,6 +1034,13 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
                     const __nv_bfloat162 bf2 = __floats2bfloat162_rn(v0, v1);
                     *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&bf2);
                 }
+            } else if (a.dst_bf16) {
+                uint16_t* out = a.dst_bf16 + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const __nv_bfloat162 bf2 = __floats2bfloat162_rn(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&bf2);
+                }
             } else {
                 float* out = a.dst + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
 #pragma unroll
@@ -1266,7 +1281,7 @@ void run(const Product& p, void* stream) {
     GemmArgs a{};
     for (int j = 0; j < p.n; ++j) a.blob[j] = p.blob[j];
     a.w_off = p.w_off; a.w_cols = (int) p.w_cols; a.half = (int) (p.w_rows / 2); a.a4 = (const uint8_t*) p.a4;
-    a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.ld_dst = p.ld_dst;
+    a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.dst_bf16 = p.dst_bf16; a.ld_dst = p.ld_dst;
     a.tail_off = p.tail_off;
     a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) (p.w_cols / 2) : nullptr;
     const int block_rows = kBlockTiles * kTileTokens;
@@ -1307,7 +1322,9 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     for (int i = 0; i < n; ++i) dn.blob[i] = gu.blob[i];
     dn.w_off = g.down_off; dn.w_rows = kN; dn.w_cols = kFF; dn.n = n;
     dn.a4 = g.a4h; dn.gs = g.gsh; dn.bounds = g.rel; dn.tile_off = g.toh;
-    dn.dst = g.dm + r0 * kN; dn.ld_dst = kN; dn.max_rows = maxr;
+    dn.dst = g.dm ? g.dm + r0 * kN : nullptr;
+    dn.dst_bf16 = g.dm16 ? g.dm16 + r0 * kN : nullptr;
+    dn.ld_dst = kN; dn.max_rows = maxr;
     run(dn, stream);
 }
 
@@ -1354,7 +1371,7 @@ void run_batch(const Batch& b, void* stream) {
     dn.w_off = b.down_off; dn.w_cols = kFF; dn.half = kN / 2; dn.n = b.n;
     dn.a4 = (const uint8_t*) b.a4h; dn.gs = b.gsh;
     dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
-    dn.dst = b.dm; dn.ld_dst = kN;
+    dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN;
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 

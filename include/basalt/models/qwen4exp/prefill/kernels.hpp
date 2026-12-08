@@ -32,6 +32,27 @@ constexpr int64_t kUpMixMinT = 33;
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                uint16_t* mixed16_lo = nullptr);
+/// BF16 residual-stream overloads for Prefill P2 (m.Rb).
+void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
+              int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
+bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
+               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
+               uint16_t* mixed16_lo = nullptr);
+struct HcCombine {
+    const uint16_t* Dm = nullptr;       ///< BF16 Dm rows (preferred on GPU FP4 path)
+    const float* Dm_f32 = nullptr;      ///< FP32 Dm rows (fallback for MMQ / CPU / peer path)
+    const int32_t* slot = nullptr;
+    const float* w = nullptr;
+    const uint16_t* shared = nullptr;   ///< BF16 shared expert rows
+    const float* sg = nullptr;
+    int k = 0;
+};
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
+void r_widen(uint16_t* R, int64_t n, void* stream);
+void r_narrow(uint16_t* R, int64_t n, void* stream);
+void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream);
+void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
@@ -50,7 +71,9 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 using kernels::gdn_conv;
 using kernels::gdn_gates;
 using kernels::gdn_recurrence;
+using kernels::gdn_recurrence_bf16_fused;
 using kernels::gdn_work_bytes;
+using kernels::gdn_work_bytes_fused;
 
 // ---- MoE
 /// softmax over the n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router); `norm` false:
@@ -64,6 +87,7 @@ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* s
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate; `width` 0: the expert width)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width = 0);
+void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width = 0);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
@@ -75,6 +99,10 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_j w[t, j] * D[slot[t, j], :] over the k picks
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, int64_t k, void* stream);
+void moe_combine_bf16(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg,
+                      uint16_t* bo, int64_t T, int64_t k, void* stream);
+void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg,
+                   uint16_t* bo, int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).

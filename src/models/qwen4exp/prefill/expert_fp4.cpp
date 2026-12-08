@@ -61,6 +61,10 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.a4h = fp.a4h;
         b.gsh = fp.gsh;
         b.dm = m.Dm;
+        if (prefill_bf16_hc_on() && prefill_bf16_dm_on()) {
+            b.dm16 = m.Dm16;
+            dm_is_bf16 = true;
+        }
         b.n_embd = (int) N; b.ff = (int) FF;
         if (k > k0) {
             wait_issued(k - 1);
@@ -92,7 +96,14 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.ids = m.src_dev; fg.a4x = fp.a4x; fg.gsx = fp.gsx; fg.tokens = T;
     fg.down_off = lay.fmt[(size_t) l].down_off;
     fg.tail_off = lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
-    fg.h = m.H; fg.dm = m.Dm;
+    fg.h = m.H;
+    if (prefill_bf16_hc_on() && prefill_bf16_dm_on() && !cpu_fut.valid() && !peer_now && fp4_l) {
+        fg.dm = nullptr;
+        fg.dm16 = m.Dm16;
+        chunk.dm_is_bf16 = true;
+    } else {
+        fg.dm = m.Dm;
+    }
     fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);

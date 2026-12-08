@@ -82,6 +82,9 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::ahead_n)& ahead_n = chunk.ahead_n;
     decltype(Chunk::guess_for)& guess_for = chunk.guess_for;
     decltype(Chunk::normed)& normed = chunk.normed;
+    decltype(Chunk::have_cb)& have_cb = chunk.have_cb;
+    decltype(Chunk::pending_cb)& pending_cb = chunk.pending_cb;
+    decltype(Chunk::dm_is_bf16)& dm_is_bf16 = chunk.dm_is_bf16;
     int64_t l;
     // The Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -

@@ -38,14 +38,19 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    uint16_t* Rb = nullptr;                  // BF16 alias of R (first half) for Prefill P2
     float* grs = nullptr;                    // the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     float* bo = nullptr;
+    uint16_t* bo16 = nullptr;                // BF16 alias of bo
+    uint8_t* act_i8 = nullptr;               // W8A8 INT8 activation plane
     // GDN
     float* gdn_bridge = nullptr;  // one FP32 recurrent matrix for bulk prefill
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
+    uint16_t *qkv16 = nullptr, *z16 = nullptr, *y16 = nullptr;
+    void* gdn_work = nullptr;                // fused-conv GDN scratch (aliases hbuf)
     uint16_t* y_h = nullptr;
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
@@ -62,6 +67,7 @@ struct Prefill::Impl {
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;
+    uint16_t *Dm16 = nullptr, *sgate16 = nullptr, *sup16 = nullptr, *shared16 = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity

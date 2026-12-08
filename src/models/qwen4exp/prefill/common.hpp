@@ -1,12 +1,14 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include <algorithm>
 #include <chrono>
+#include <initializer_list>
 #include <string>
 
 namespace basalt::prefill::detail {
@@ -72,9 +74,44 @@ constexpr int DQ = 8;
 constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
+inline bool prefill_p2_on() {
+    static const bool v = basalt::core::exp_flag("prefill_p2", 1.0) != 0.0;
+    return v;
+}
+inline bool prefill_w8a8_on() {
+    static const bool v = basalt::core::exp_flag("prefill_w8a8", prefill_p2_on() ? 1.0 : 0.0) != 0.0;
+    return v;
+}
+inline bool prefill_bf16_gdn_on() {
+    static const bool v = basalt::core::exp_flag("prefill_bf16_gdn", prefill_p2_on() ? 1.0 : 0.0) != 0.0;
+    return v;
+}
+inline bool prefill_bf16_hc_on() {
+    static const bool v = basalt::core::exp_flag("prefill_bf16_hc", prefill_p2_on() ? 1.0 : 0.0) != 0.0;
+    return v;
+}
+inline bool prefill_bf16_dm_on() {
+    static const bool v = basalt::core::exp_flag("prefill_bf16_dm", prefill_bf16_hc_on() ? 1.0 : 0.0) != 0.0;
+    return v;
+}
+inline bool prefill_hc_i8_on() {
+    static const bool v = basalt::core::exp_flag("prefill_hc_i8", 0.0) != 0.0;
+    return v;
+}
+
+template <class RT>
+void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const RT* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
+struct DenseOut {
+    const char* suffix;
+    const core::WeightRef* w;
+    void* Y;
+    int64_t ldy = 0;
+};
+bool dense_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T,
+                std::initializer_list<DenseOut> outs, std::string& err,
+                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store, int x_type = 1);
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,

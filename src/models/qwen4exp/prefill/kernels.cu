@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -99,6 +101,55 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
         default: return prefill_flash::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     }
 }
+void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo); break;
+        case kA3bShape: prefill_a3b::gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo); break;
+        default: prefill_flash::gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+    }
+}
+bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    switch (shape_index()) {
+        case kMoeShape: return prefill_moe::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        case kA3bShape: return prefill_a3b::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        default: return prefill_flash::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+    }
+}
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb); break;
+        case kA3bShape: prefill_a3b::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb); break;
+        default: prefill_flash::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+    }
+}
+void r_widen(uint16_t* R, int64_t n, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::r_widen(R, n, stream); break;
+        case kA3bShape: prefill_a3b::r_widen(R, n, stream); break;
+        default: prefill_flash::r_widen(R, n, stream);
+    }
+}
+void r_narrow(uint16_t* R, int64_t n, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::r_narrow(R, n, stream); break;
+        case kA3bShape: prefill_a3b::r_narrow(R, n, stream); break;
+        default: prefill_flash::r_narrow(R, n, stream);
+    }
+}
+void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_write(R, bo, inj, T, stream); break;
+        case kA3bShape: prefill_a3b::gr_write(R, bo, inj, T, stream); break;
+        default: prefill_flash::gr_write(R, bo, inj, T, stream);
+    }
+}
+void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_broadcast(e, R, T, stream); break;
+        case kA3bShape: prefill_a3b::gr_broadcast(e, R, T, stream); break;
+        default: prefill_flash::gr_broadcast(e, R, T, stream);
+    }
+}
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo); break;
@@ -176,6 +227,13 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
         default: prefill_flash::swiglu_pair(g, u, h16, n, stream, width);
     }
 }
+void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_pair_i8(g, u, plane, n, stream, width); break;
+        case kA3bShape: prefill_a3b::swiglu_pair_i8(g, u, plane, n, stream, width); break;
+        default: prefill_flash::swiglu_pair_i8(g, u, plane, n, stream, width);
+    }
+}
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::copy_f32_wide(dst, src, n, stream); break;
@@ -202,6 +260,20 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
         case kMoeShape: prefill_moe::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream); break;
         case kA3bShape: prefill_a3b::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream); break;
         default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
+    }
+}
+void moe_combine_bf16(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::moe_combine_bf16(Dm, slot, w, shared, sg, bo, T, k, stream); break;
+        case kA3bShape: prefill_a3b::moe_combine_bf16(Dm, slot, w, shared, sg, bo, T, k, stream); break;
+        default: prefill_flash::moe_combine_bf16(Dm, slot, w, shared, sg, bo, T, k, stream);
+    }
+}
+void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream); break;
+        case kA3bShape: prefill_a3b::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream); break;
+        default: prefill_flash::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream);
     }
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {

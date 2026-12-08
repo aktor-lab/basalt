@@ -9,6 +9,8 @@
 // prompt with the main card's bits.
 #pragma once
 
+#include "basalt/prefill/i8_gemm.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -54,6 +56,31 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
+    /// W given as native GGUF blocks, leaving as BF16 rows (FP32 product rounded once).
+    void bind_native(float* buf, int64_t elems) { nat_ = buf; nat_elems_ = elems; }
+    void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldy = 0);
+
+    /// Bind caller-owned activation INT8 plane (prefill::i8::plane_bytes).
+    void bind_i8(void* plane, size_t bytes) { i8_act_ = plane; i8_act_bytes_ = bytes; }
+    void* i8_plane() const { return i8_act_; }
+
+    /// Native GGUF blocks -> per-row INT8 in scratch_ -> W8A8 INT8 tensor cores (prefill::i8::gemm_segmented).
+    /// Returns true if executed on INT8 TC; false if unsupported (caller falls back to FP16 native).
+    struct NativeI8Out {
+        int ggml_type;
+        const void* blocks;
+        int64_t N;
+        void* Y;
+        int64_t ldy;
+    };
+    bool native_i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const NativeI8Out* outs, int n,
+                         prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
+
+    /// BF16/HC8 matrix -> per-row INT8 in scratch_ -> W8A8 INT8 tensor cores (e.g., hc_down [256, 8192]).
+    /// If X is null, reads already-populated i8_plane().
+    bool bf16_i8(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
+
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
@@ -66,6 +93,11 @@ private:
     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                  float beta, const char* what);
 
+    float* nat_ = nullptr;
+    int64_t nat_elems_ = 0;
+    void* i8_act_ = nullptr;
+    size_t i8_act_bytes_ = 0;
+
     void* handle_ = nullptr;
     void* lt_ = nullptr;          ///< off the main card: the cublasLt handle the main card's algorithms run through
     size_t ws_bytes_ = 0;
@@ -77,6 +109,9 @@ private:
     int device_ = -1;
 };
 
-
+/// The BF16 rows of `n` values as FP16 (exact where the value is in FP16's range), in place when in == out.
+void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream);
+/// fp16(silu(g) * u), saturated, of `rows` rows of `width` BF16 values (out may be g or u).
+void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream);
 
 }  // namespace basalt::prefill

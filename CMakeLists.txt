@@ -839,6 +839,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
+                        src/kernels/cuda/gdn_prompt_bf16.cu
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
                         src/kernels/cuda/gqa_attn.cu
@@ -2305,7 +2306,7 @@ add_library(peer_share STATIC src/prefill/peer_share.cpp)
 target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
-target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share)
+target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8)
 # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
 # the fused prompt experts: on the MMQ device code, with its flags
 add_library(model_qwen4exp_moe_fused STATIC src/models/qwen4exp/prefill/moe_fused.cu src/models/qwen4exp/prefill/moe_fused_iq.cu)
@@ -2319,6 +2320,15 @@ add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
 set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the block-scaled mma
 target_include_directories(prefill_fp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp8 PUBLIC core ${_gpu_runtime_target})
+# a prompt chunk's products against INT8 weights on the INT8 tensor cores (W8A8, mma m16n8k32 s8)
+add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu)
+set_target_properties(prefill_i8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(prefill_i8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(prefill_i8 PUBLIC core ${_gpu_runtime_target})
+if(BASALT_MODEL_QWEN4EXP)
+  add_executable(native_proj_bench tests/kernels/native_proj_bench.cu)
+  target_link_libraries(native_proj_bench PRIVATE model_qwen4exp_prefill prefill_i8 kernels ${_gpu_runtime_target})
+endif()
 if(BUILD_TESTING)
   # the quantizer and product against CPU references, rows bitwise at any chunk length; --bench for TFLOP/s
   add_executable(fp8_gemm_test tests/kernels/fp8_gemm_test.cpp)

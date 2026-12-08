@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -167,6 +168,9 @@ struct Prefill::Run::Chunk {
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+    bool have_cb = false;  // folded MoE combine deferred to next half's hc_read
+    HcCombine pending_cb{};
+    bool dm_is_bf16 = false;
 };
 
 }  // namespace basalt::prefill

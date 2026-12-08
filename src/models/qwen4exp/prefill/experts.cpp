@@ -10,6 +10,7 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::execute() {
+    dm_is_bf16 = false;
     if (fused_l) {
         if (!fused()) return false;
     } else if (fp4_fused_l) {

@@ -24,4 +24,12 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 /// The same into FP32 (tests and small tensors).
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream);
 
+/// Whether dequant_i8 supports this GGML quant type.
+bool dequant_i8_supported(int ggml_type) noexcept;
+
+/// Native GGUF blocks -> symmetric per-row INT8 codes [rows][cols] + FP32 scales [rows] (amax / 127),
+/// matching prefill::i8::quantize_into on exact FP32 dequantized rows.
+void dequant_i8(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, int8_t* codes,
+                float* scales, void* stream);
+
 }  // namespace basalt::kernels

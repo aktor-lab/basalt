@@ -265,4 +265,150 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
+namespace {
+__global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t width,
+                                   int64_t ldy) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+}
+__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = __uint_as_float((uint32_t) in[i] << 16);
+    out[i] = __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
+}
+__global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
+                                       uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = __uint_as_float((uint32_t) g[i] << 16), b = __uint_as_float((uint32_t) u[i] << 16);
+    const float h = a / (1.0f + __expf(-a)) * b;
+    out[i] = __half_as_ushort(__float2half_rn(isnan(h) ? h : fminf(fmaxf(h, -65504.0f), 65504.0f)));
+}
+unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
+size_t al256_b(size_t v) { return (v + 255) & ~(size_t) 255; }
+}  // namespace
+
+void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+    if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for native_bf16 %lld x %lld", (long long) N, (long long) K);
+        std::exit(1);
+    }
+    for (int64_t r0 = 0; r0 < N; r0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, N - r0);
+        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        const int64_t tb = nat_elems_ / n;
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t m = std::min<int64_t>(tb, T - t0);
+            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+        }
+    }
+}
+
+bool Gemm::native_i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const NativeI8Out* outs, int n,
+                           prefill::i8::Epilogue epi) {
+    if (T <= 0 || n <= 0) return true;
+    if (n > prefill::i8::kMaxSegments || (K % 128) != 0 || scratch_ == nullptr || i8_act_ == nullptr) return false;
+    if (prefill::i8::plane_bytes(T, K) > i8_act_bytes_) return false;
+    for (int i = 0; i < n; ++i) {
+        if (!basalt::kernels::dequant_i8_supported(outs[i].ggml_type) || outs[i].blocks == nullptr) return false;
+        if (outs[i].N <= 0 || (outs[i].N % 128) != 0) return false;
+        const int64_t ld = outs[i].ldy > 0 ? outs[i].ldy : outs[i].N;
+        if ((ld % 2) != 0 || ld < outs[i].N) return false;
+        if (((uintptr_t) outs[i].Y & 7) != 0) return false;
+    }
+    const size_t scratch_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+    if (X != nullptr) {
+        const auto in_t = x_type == 1 ? prefill::i8::In::F16 : prefill::i8::In::BF16;
+        prefill::i8::quantize(X, in_t, T, K, K, i8_act_, stream_);
+    }
+    uint8_t* const sbase = reinterpret_cast<uint8_t*>(scratch_);
+    int i0 = 0;
+    while (i0 < n) {
+        // Pack as many whole segments as fit in scratch_bytes
+        prefill::i8::Segment segs[prefill::i8::kMaxSegments];
+        int cnt = 0;
+        size_t off = 0;
+        while (i0 + cnt < n) {
+            const NativeI8Out& o = outs[i0 + cnt];
+            const size_t need = al256_b(prefill::i8::plane_bytes(o.N, K));
+            if (off + need > scratch_bytes) break;
+            int8_t* w_codes = reinterpret_cast<int8_t*>(sbase + off);
+            float* w_scales = prefill::i8::plane_scales(w_codes, o.N, K);
+            basalt::kernels::dequant_i8(o.ggml_type, o.blocks, 0, o.N, K, w_codes, w_scales, stream_);
+            segs[cnt] = {w_codes, o.N, o.Y, o.ldy > 0 ? o.ldy : o.N, w_scales};
+            off += need;
+            ++cnt;
+        }
+        if (cnt > 0) {
+            prefill::i8::gemm_segmented(segs, cnt, K, i8_act_, T, epi, stream_, workspace_, ws_bytes_);
+            i0 += cnt;
+            continue;
+        }
+        // Single segment larger than scratch_bytes: slice in multiples of 128 rows
+        const NativeI8Out& o = outs[i0];
+        const int64_t max_rows = ((int64_t) (scratch_bytes / ((size_t) K + 8))) & ~127LL;
+        if (max_rows <= 0) return false;
+        const int64_t ld = o.ldy > 0 ? o.ldy : o.N;
+        const size_t elem_b = epi == prefill::i8::Epilogue::StoreBF16 ? sizeof(uint16_t) : sizeof(float);
+        for (int64_t r0 = 0; r0 < o.N; r0 += max_rows) {
+            const int64_t nr = std::min<int64_t>(max_rows, o.N - r0);
+            int8_t* w_codes = reinterpret_cast<int8_t*>(sbase);
+            float* w_scales = prefill::i8::plane_scales(w_codes, nr, K);
+            basalt::kernels::dequant_i8(o.ggml_type, o.blocks, r0, nr, K, w_codes, w_scales, stream_);
+            prefill::i8::Segment seg{w_codes, nr, static_cast<uint8_t*>(o.Y) + (size_t) r0 * elem_b, ld, w_scales};
+            prefill::i8::gemm_segmented(&seg, 1, K, i8_act_, T, epi, stream_, workspace_, ws_bytes_);
+        }
+        ++i0;
+    }
+    return true;
+}
+
+bool Gemm::bf16_i8(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0) return true;
+    if ((N % 128) != 0 || (K % 128) != 0 || scratch_ == nullptr || i8_act_ == nullptr) return false;
+    if (prefill::i8::plane_bytes(T, K) > i8_act_bytes_) return false;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if ((ld % 2) != 0 || ld < N || ((uintptr_t) Y & 7) != 0) return false;
+    const size_t scratch_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+    const size_t w_i8_bytes = al256_b(prefill::i8::plane_bytes(N, K));
+    const uint16_t* w_bf = W;
+    basalt::kernels::Hc8View hv;
+    const bool is_hc8 = basalt::kernels::hc8_view(W, hv) && hv.owned;
+    if (is_hc8) {
+        // Need space for both BF16 dequant and INT8 plane in scratch_
+        const size_t bf_bytes = al256_b((size_t) N * (size_t) K * sizeof(uint16_t));
+        if (hv.rows != N || hv.cols != K || bf_bytes + w_i8_bytes > scratch_bytes) return false;
+        uint16_t* bf_dst = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(scratch_) + w_i8_bytes);
+        basalt::kernels::hc8_dequant_bf16(hv, 0, N, bf_dst, stream_);
+        w_bf = bf_dst;
+    } else if (w_i8_bytes > scratch_bytes) {
+        return false;
+    }
+    if (X != nullptr) {
+        prefill::i8::quantize(X, prefill::i8::In::BF16, T, K, K, i8_act_, stream_);
+    }
+    int8_t* w_codes = reinterpret_cast<int8_t*>(scratch_);
+    float* w_scales = prefill::i8::plane_scales(w_codes, N, K);
+    prefill::i8::quantize_into(w_bf, prefill::i8::In::BF16, N, K, K, w_codes, w_scales, stream_);
+    prefill::i8::Segment seg{w_codes, N, Y, ld, w_scales};
+    prefill::i8::gemm_segmented(&seg, 1, K, i8_act_, T, prefill::i8::Epilogue::Store, stream_, workspace_, ws_bytes_);
+    return true;
+}
+
+void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
+    if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
+}
+
+void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {
+    if (rows > 0) swiglu_pair_f16_kernel<<<blocks_of(rows * width), 256, 0, (cudaStream_t) stream>>>(g, u, out, rows * width);
+}
+
 }  // namespace basalt::prefill

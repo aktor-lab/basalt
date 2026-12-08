@@ -84,19 +84,22 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
 // the conv input, which the recurrence reuses as its scratch
 uint64_t gdn_qkv_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 4, gdn_work_bytes((int64_t) T, (int) HV)); }
+uint64_t gdn_hbuf_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 4, gdn_work_bytes_fused((int64_t) T, (int) HV)); }
 uint64_t gdn_set_bytes(size_t T, size_t bridge_values) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint8_t>(gdn_qkv_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
-    a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+    a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_hbuf_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     if (bridge_values) a.take<float>(bridge_values, ok);
     return a.used;
 }
-// the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
-uint64_t hc_set_bytes(size_t T) {
+// the hyper-connection's rows kept between halves: gated/lo/lo16 at region+0; xn16 after moe_bytes so folded HcCombine
+// can read Dm/shared while hc_read writes xn16 without aliasing
+uint64_t hc_set_bytes(size_t T, uint64_t moe_bytes) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * D, ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
-    a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
-    return a.used;
+    Alloc x; x.count_only = true;
+    x.take<uint16_t>(T * D, ok);
+    return std::max<uint64_t>(a.used, moe_bytes + x.used);
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s) {
@@ -281,10 +284,15 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.R = o.take<float>(T * D, ok);
+    m.Rb = reinterpret_cast<uint16_t*>(m.R);
     m.inj = o.take<float>(T * HC, ok);
+    m.grs = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
+    m.bo16 = reinterpret_cast<uint16_t*>(m.bo);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+    m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -297,26 +305,31 @@ bool Prefill::carve(size_t T, void* alloc) {
         const bool fz = fused_layout(T, m.src != nullptr);
         const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
+        const uint64_t moe_b = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
         const uint64_t region = std::max({gdn_set_bytes(T, bridge_values), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s),
-                                          moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+                                          moe_b, hc_set_bytes(T, moe_b)});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
         {
-            // the hyper-connection's rows are only live between one half's end and the next half's mix, when the
-            // region holds no scratch, and the embedding rows before the first layer's: they sit at its start
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
             m.gated = h.take<float>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
-            m.xn16 = h.take<uint16_t>(T * D, ok); m.grs = h.take<float>(T * HC, ok);
+            Alloc x;
+            x.base = base + moe_b; x.cap = region - moe_b; x.owned = &m.owned;
+            m.xn16 = x.take<uint16_t>(T * D, ok);
             m.emb = m.gated;
         }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
-        m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
-        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-        m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
+        m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.qkv16 = reinterpret_cast<uint16_t*>(m.qkv);
+        m.z = a.take<float>(T * ZV, ok); m.z16 = reinterpret_cast<uint16_t*>(m.z);
+        m.ab = a.take<float>(T * 2 * HV, ok);
+        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok);
+        m.hbuf = (float*) a.take<uint8_t>(gdn_hbuf_bytes(T), ok); m.gdn_work = m.hbuf;
+        m.y = a.take<float>(T * ZV, ok); m.y16 = reinterpret_cast<uint16_t*>(m.y);
+        m.y_h = a.take<uint16_t>(T * ZV, ok);
         m.gdn_bridge = bridge_values ? a.take<float>(bridge_values, ok) : nullptr;
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
@@ -334,9 +347,12 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
-        m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * SFF, ok); m.sup = c.take<float>(T * SFF, ok); m.sh_h = c.take<uint16_t>(T * SFF, ok);
-        m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+        m.Dm = c.take<float>(T * K * N, ok); m.Dm16 = reinterpret_cast<uint16_t*>(m.Dm);
+        m.sgate = c.take<float>(T * SFF, ok); m.sgate16 = reinterpret_cast<uint16_t*>(m.sgate);
+        m.sup = c.take<float>(T * SFF, ok); m.sup16 = reinterpret_cast<uint16_t*>(m.sup);
+        m.sh_h = c.take<uint16_t>(T * SFF, ok);
+        m.shared = c.take<float>(T * N, ok); m.shared16 = reinterpret_cast<uint16_t*>(m.shared);
+        m.sg = c.take<float>(T, ok);
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
@@ -415,10 +431,11 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: R, inj, mixed, mixed_bf, mixed_h, bo (the hyper-connection rows live in the region).
+    // `carve`'s order, buffer for buffer: R, inj, grs, mixed, mixed_bf, mixed_h, bo, steps_dev, act_i8.
     f(T * D);
-    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
+    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+    o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -426,9 +443,9 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     const size_t bridge_values = basalt::kernels::gdn_state_is_scaled(g.gdn_state_dtype) ? core::GdnStateLayout(g).matrix_values : 0;
+    const uint64_t moe_b = moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true));
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, bridge_values), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
-                                       hc_set_bytes(T)}), ok);
+                                       moe_b, hc_set_bytes(T, moe_b)}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();

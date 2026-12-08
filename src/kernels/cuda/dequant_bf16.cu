@@ -4,6 +4,7 @@
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 #include "basalt/kernels/packed_byte.hpp"
 
 #include <cuda_fp16.h>
@@ -365,6 +366,141 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     if (e != cudaSuccess) { basalt::log::error("basalt", "dequant launch: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
+// Single-pass-read Q6_K -> per-row symmetric INT8 (codes + FP32 scale = amax / 127).
+// Each warp decodes SB_PER_WARP 256-element Q6_K super-blocks into registers, reduces row amax,
+// and writes coalesced 32-byte warp runs directly from registers (0 intermediate memory, 0 spills).
+template <int NWARPS, int SB_PER_WARP>
+__global__ void __launch_bounds__(NWARPS * 32) dequant_q6k_i8_kernel(
+    const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t cols,
+    int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t r = (int64_t) blockIdx.x;
+    const uint8_t* row = blocks + (row0 + r) * row_bytes;
+    int8_t* dst = codes + r * cols;
+    const int warp = threadIdx.x >> 5, l = threadIdx.x & 31, is = l >> 4;
+    float v[SB_PER_WARP][8];
+    float a = 0.0f;
+#pragma unroll
+    for (int s = 0; s < SB_PER_WARP; ++s) {
+        const int sb = warp + s * NWARPS;
+        const uint8_t* b = row + (size_t) sb * 210;
+        const float d = h2f(b + 208);
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql = b + 64 * n;
+            const uint8_t* qh = b + 128 + 32 * n;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + 8 * n;
+            const uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+            const int q0 = (ql0 & 0xF) | (((qhv >> 0) & 3) << 4);
+            const int q1 = (ql1 & 0xF) | (((qhv >> 2) & 3) << 4);
+            const int q2 = (ql0 >> 4) | (((qhv >> 4) & 3) << 4);
+            const int q3 = (ql1 >> 4) | (((qhv >> 6) & 3) << 4);
+            const float x0 = d * (float) sc[is + 0] * (float) (q0 - 32);
+            const float x1 = d * (float) sc[is + 2] * (float) (q1 - 32);
+            const float x2 = d * (float) sc[is + 4] * (float) (q2 - 32);
+            const float x3 = d * (float) sc[is + 6] * (float) (q3 - 32);
+            v[s][4 * n + 0] = x0;
+            v[s][4 * n + 1] = x1;
+            v[s][4 * n + 2] = x2;
+            v[s][4 * n + 3] = x3;
+            a = fmaxf(a, fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+        }
+    }
+    __shared__ float red[NWARPS];
+    const float amax = basalt::prefill::i8::block_amax<NWARPS * 32>(a, red);
+    const float inv = basalt::prefill::i8::row_inv(amax);
+#pragma unroll
+    for (int s = 0; s < SB_PER_WARP; ++s) {
+        const int sb = warp + s * NWARPS;
+        int8_t* base = dst + sb * 256 + l;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            base[n * 128 + 0] = basalt::prefill::i8::code(v[s][4 * n + 0], inv);
+            base[n * 128 + 32] = basalt::prefill::i8::code(v[s][4 * n + 1], inv);
+            base[n * 128 + 64] = basalt::prefill::i8::code(v[s][4 * n + 2], inv);
+            base[n * 128 + 96] = basalt::prefill::i8::code(v[s][4 * n + 3], inv);
+        }
+    }
+    if (threadIdx.x == 0) scales[r] = basalt::prefill::i8::row_scale(amax);
+}
+
+// General 2-pass Q6_K -> per-row symmetric INT8 for arbitrary cols % 256 == 0 (0 local arrays, 0 spills).
+__global__ void __launch_bounds__(256) dequant_q6k_i8_gen_kernel(
+    const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t cols,
+    int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t r = (int64_t) blockIdx.x;
+    const uint8_t* row = blocks + (row0 + r) * row_bytes;
+    int8_t* dst = codes + r * cols;
+    const int warp = threadIdx.x >> 5, l = threadIdx.x & 31, is = l >> 4;
+    const int nsb = (int) (cols >> 8);
+    float a = 0.0f;
+    for (int sb = warp; sb < nsb; sb += 8) {
+        const uint8_t* b = row + (size_t) sb * 210;
+        const float d = h2f(b + 208);
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql = b + 64 * n;
+            const uint8_t* qh = b + 128 + 32 * n;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + 8 * n;
+            const uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+            const float x0 = d * (float) sc[is + 0] * (float) (((ql0 & 0xF) | (((qhv >> 0) & 3) << 4)) - 32);
+            const float x1 = d * (float) sc[is + 2] * (float) (((ql1 & 0xF) | (((qhv >> 2) & 3) << 4)) - 32);
+            const float x2 = d * (float) sc[is + 4] * (float) (((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32);
+            const float x3 = d * (float) sc[is + 6] * (float) (((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32);
+            a = fmaxf(a, fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+        }
+    }
+    __shared__ float red[8];
+    const float amax = basalt::prefill::i8::block_amax<256>(a, red);
+    const float inv = basalt::prefill::i8::row_inv(amax);
+    for (int sb = warp; sb < nsb; sb += 8) {
+        const uint8_t* b = row + (size_t) sb * 210;
+        const float d = h2f(b + 208);
+        int8_t* base = dst + sb * 256 + l;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql = b + 64 * n;
+            const uint8_t* qh = b + 128 + 32 * n;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + 8 * n;
+            const uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+            const float x0 = d * (float) sc[is + 0] * (float) (((ql0 & 0xF) | (((qhv >> 0) & 3) << 4)) - 32);
+            const float x1 = d * (float) sc[is + 2] * (float) (((ql1 & 0xF) | (((qhv >> 2) & 3) << 4)) - 32);
+            const float x2 = d * (float) sc[is + 4] * (float) (((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32);
+            const float x3 = d * (float) sc[is + 6] * (float) (((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32);
+            base[n * 128 + 0] = basalt::prefill::i8::code(x0, inv);
+            base[n * 128 + 32] = basalt::prefill::i8::code(x1, inv);
+            base[n * 128 + 64] = basalt::prefill::i8::code(x2, inv);
+            base[n * 128 + 96] = basalt::prefill::i8::code(x3, inv);
+        }
+    }
+    if (threadIdx.x == 0) scales[r] = basalt::prefill::i8::row_scale(amax);
+}
+
+// Q8_0 -> per-row symmetric INT8 (0 local arrays, 0 spills).
+__global__ void __launch_bounds__(256) dequant_q80_i8_kernel(
+    const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t cols,
+    int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t r = (int64_t) blockIdx.x;
+    const uint8_t* row = blocks + (row0 + r) * row_bytes;
+    int8_t* dst = codes + r * cols;
+    const int warp = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int nb = (int) (cols >> 5);
+    float a = 0.0f;
+    for (int bi = warp; bi < nb; bi += 8) {
+        const uint8_t* b = row + (size_t) bi * 34;
+        const float v = (float) (int8_t) b[2 + l] * h2f(b);
+        a = fmaxf(a, fabsf(v));
+    }
+    __shared__ float red[8];
+    const float amax = basalt::prefill::i8::block_amax<256>(a, red);
+    const float inv = basalt::prefill::i8::row_inv(amax);
+    for (int bi = warp; bi < nb; bi += 8) {
+        const uint8_t* b = row + (size_t) bi * 34;
+        const float v = (float) (int8_t) b[2 + l] * h2f(b);
+        dst[bi * 32 + l] = basalt::prefill::i8::code(v, inv);
+    }
+    if (threadIdx.x == 0) scales[r] = basalt::prefill::i8::row_scale(amax);
+}
+
 }  // namespace
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
@@ -399,6 +535,45 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
         return;
     }
     launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
+}
+
+bool dequant_i8_supported(int ggml_type) noexcept {
+    return ggml_type == 14 || ggml_type == 8;
+}
+
+void dequant_i8(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, int8_t* codes,
+                float* scales, void* stream) {
+    int be = 0, bb = 0;
+    if (!dequant_i8_supported(ggml_type) || !geometry(ggml_type, be, bb) || cols % be != 0 || rows <= 0) {
+        basalt::log::error("basalt", "dequant_i8: unsupported type %d or shape %lld x %lld", ggml_type,
+                           (long long) rows, (long long) cols);
+        std::exit(1);
+    }
+    const int64_t row_bytes = (cols / be) * bb;
+    const uint8_t* p = (const uint8_t*) blocks;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (ggml_type == 14) {
+        if (cols == 2048) {
+            dequant_q6k_i8_kernel<8, 1><<<(unsigned) rows, 256, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+        } else if (cols == 4096) {
+            dequant_q6k_i8_kernel<8, 2><<<(unsigned) rows, 256, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+        } else if (cols == 512) {
+            dequant_q6k_i8_kernel<2, 1><<<(unsigned) rows, 64, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+        } else if (cols == 1024) {
+            dequant_q6k_i8_kernel<4, 1><<<(unsigned) rows, 128, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+        } else if (cols == 2560) {
+            dequant_q6k_i8_kernel<10, 1><<<(unsigned) rows, 320, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+        } else {
+            dequant_q6k_i8_gen_kernel<<<(unsigned) rows, 256, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+        }
+    } else {
+        dequant_q80_i8_kernel<<<(unsigned) rows, 256, 0, st>>>(p, row_bytes, row0, cols, codes, scales);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "dequant_i8 launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 }  // namespace basalt::kernels

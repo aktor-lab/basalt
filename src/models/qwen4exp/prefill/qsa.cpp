@@ -37,9 +37,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+    if (!dense_proj(m.gemm, v, m.mixed_h, T,
+                    {{"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}, {"attn_q.weight", wq, m.Qf}},
+                    err, i8::Epilogue::Store))
+        return false;
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
@@ -188,7 +189,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         }
     if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
-    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+    if (prefill_bf16_hc_on()) {
+        if (!dense_proj(m.gemm, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo16}}, err, i8::Epilogue::StoreBF16))
+            return false;
+    } else {
+        if (!dense_proj(m.gemm, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err, i8::Epilogue::Store))
+            return false;
+    }
     ++qsa_index;
     return true;
 }
