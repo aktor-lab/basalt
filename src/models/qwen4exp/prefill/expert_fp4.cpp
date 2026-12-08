@@ -62,6 +62,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.down_off = f.down_off;
         b.tail_off = f.bytes - f.tail;
         b.h_bf16 = reinterpret_cast<uint16_t*>(m.H);
+        b.h_f32 = (T < stream_all_min() && e0 == 0 && b.n == E) ? m.H : nullptr;
         b.a4h = fp.a4h;
         b.gsh = fp.gsh;
         b.dm = m.Dm;

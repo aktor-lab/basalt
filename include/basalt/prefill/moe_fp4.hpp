@@ -145,6 +145,7 @@ struct Batch {
     int64_t total_rows = 0;                 ///< T * K (upper bound for grid sizing)
     size_t down_off = 0, tail_off = 0;
     uint16_t* h_bf16 = nullptr;             ///< [T * K][ff] BF16 intermediate H (absolute rows)
+    float* h_f32 = nullptr;                 ///< optional [T * K][ff] FP32 intermediate H (bit-exact with Group::compute_fp4 for T < stream_all_min)
     void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
     float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)

@@ -898,7 +898,7 @@ struct BatchGemmArgs {
     size_t tail_off;
 };
 
-template <bool GATHER, bool SWIGLU>
+template <bool GATHER, bool SWIGLU, bool F32_H = false>
 __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemmArgs a) {
     constexpr int TM = 1, NS = stages<TM>();
     const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
@@ -1017,7 +1017,15 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
             const int t = mt * 16 + group + 8 * h;
             if (tl * kTileTokens + t >= cnt) continue;
             const float g = GATHER ? a.gs[tok_s[warp_m * kTileTokens + t]] : a.gs[tile * kTileTokens + t];
-            if constexpr (SWIGLU) {
+            if constexpr (SWIGLU && F32_H) {
+                float* out = a.dst + (row0 + t) * a.ld_dst + rb * 64 + warp_n * 16 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float v0 = swiglu_tail(__fmul_rn(acc[mt][r][2 * h], g), __fmul_rn(acc[mt][r + 2][2 * h], g), tail);
+                    const float v1 = swiglu_tail(__fmul_rn(acc[mt][r][2 * h + 1], g), __fmul_rn(acc[mt][r + 2][2 * h + 1], g), tail);
+                    *(float2*) (out + 8 * r) = make_float2(v0, v1);
+                }
+            } else if constexpr (SWIGLU) {
                 uint16_t* out = a.dst_bf16 + (row0 + t) * a.ld_dst + rb * 64 + warp_n * 16 + 2 * tig;
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
@@ -1101,17 +1109,17 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
     }
 }
 
-template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, dim3 grid, cudaStream_t s) {
+template <bool GATHER, bool SWIGLU, bool F32_H = false> void launch_batch(const BatchGemmArgs& a, dim3 grid, cudaStream_t s) {
     static std::atomic<bool> configured[64];
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(batch_gemm_kernel<GATHER, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        ck(cudaFuncSetAttribute(batch_gemm_kernel<GATHER, SWIGLU, F32_H>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 smem_bytes<1>()), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
-    batch_gemm_kernel<GATHER, SWIGLU><<<grid, kThreads, smem_bytes<1>(), s>>>(a);
+    batch_gemm_kernel<GATHER, SWIGLU, F32_H><<<grid, kThreads, smem_bytes<1>(), s>>>(a);
     ck(cudaGetLastError(), "batch_gemm");
 }
 
@@ -1341,13 +1349,19 @@ void run_batch(const Batch& b, void* stream) {
     gu.gs = b.gsx;
     gu.bounds = b.bounds; gu.tile_off = b.tile_off; gu.blk_off = b.blk_off;
     gu.ids = b.ids;
-    gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF; gu.tail_off = b.tail_off;
-    launch_batch<true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
-
-    const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
-    if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    ck(cudaGetLastError(), "quantize_bf16");
+    gu.ld_dst = kFF; gu.tail_off = b.tail_off;
+    if (b.h_f32 != nullptr) {
+        gu.dst = b.h_f32;
+        launch_batch<true, true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
+        quantize(b.h_f32, nullptr, b.bounds, b.tile_off, b.n, b.a4h, b.gsh, kFF, kFF, b.total_rows, s);
+    } else {
+        gu.dst_bf16 = b.h_bf16;
+        launch_batch<true, true, false>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
+        const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
+        if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+        else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+        ck(cudaGetLastError(), "quantize_bf16");
+    }
 
     BatchGemmArgs dn{};
     for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
