@@ -201,6 +201,13 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
+    if (basalt::core::exp_flag("prefill_l2_strip", 0.0) != 0.0) {
+        if (o.deterministic_parity || o.diag_fixed_experts || !o.spec_oracle.empty()) {
+            basalt::log::error("basalt generate", "--exp prefill_l2_strip=1 is incompatible with exact parity modes");
+            return 2;
+        }
+        o.lossy.push_back({"prefill_l2_strip=1", "Tc=128 L2-resident prefill hyper-connection strip pipeline (FP32 reassociation, B1 fast-lossy)"});
+    }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }
 

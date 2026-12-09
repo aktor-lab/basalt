@@ -171,6 +171,7 @@ struct Prefill::Run::Chunk {
     bool have_cb = false;  // folded MoE combine deferred to next half's hc_read
     HcCombine pending_cb{};
     bool dm_is_bf16 = false;
+    bool hc_ready = false; // opt-in prefill_l2_strip=1 already computed this half's mixed + inj
 };
 
 }  // namespace basalt::prefill

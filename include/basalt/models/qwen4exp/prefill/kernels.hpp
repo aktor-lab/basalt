@@ -53,6 +53,11 @@ void r_widen(uint16_t* R, int64_t n, void* stream);
 void r_narrow(uint16_t* R, int64_t n, void* stream);
 void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream);
 void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream);
+/// Opt-in B1 L2-strip path: 64x32 ST=2 gr_up_mix (3 CTAs/SM, vec4 streaming epilogue) and zero-spill gr_inj.
+bool gr_up_mix_l2(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+                  float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
+                  uint16_t* mixed16_lo = nullptr);
+void gr_inj(const uint16_t* xn16, const uint16_t* wi, float* inj, int64_t inj_ld, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,

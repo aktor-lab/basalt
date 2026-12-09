@@ -148,6 +148,18 @@ void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
         case kMoeShape: prefill_moe::gr_broadcast(e, R, T, stream); break;
         case kA3bShape: prefill_a3b::gr_broadcast(e, R, T, stream); break;
         default: prefill_flash::gr_broadcast(e, R, T, stream);
+bool gr_up_mix_l2(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    switch (shape_index()) {
+        case kMoeShape: return prefill_moe::gr_up_mix_l2(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        case kA3bShape: return prefill_a3b::gr_up_mix_l2(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        default: return prefill_flash::gr_up_mix_l2(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+    }
+}
+void gr_inj(const uint16_t* xn16, const uint16_t* wi, float* inj, int64_t inj_ld, int64_t T, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_inj(xn16, wi, inj, inj_ld, T, stream); break;
+        case kA3bShape: prefill_a3b::gr_inj(xn16, wi, inj, inj_ld, T, stream); break;
+        default: prefill_flash::gr_inj(xn16, wi, inj, inj_ld, T, stream);
     }
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo) {
