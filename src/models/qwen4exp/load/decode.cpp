@@ -229,13 +229,14 @@ int decode(Context& context) {
             basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
             return 1;
         }
-        basalt::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        std::optional<basalt::spec::SuffixDrafter> sfx;
         basalt::spec::DraftPolicy policy(o.spec, 0.03, false);   // MTP or lookup window (see draft_policy.hpp)
-        std::vector<int32_t> sbuf((size_t) o.spec, 0);
+        std::vector<int32_t> sbuf(o.suffix_draft > 0 ? (size_t) o.spec : 0, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         if (o.suffix_draft > 0) {
-            for (int64_t t : o.tokens) sfx.append((int32_t) t);
-            for (int64_t t : produced) sfx.append((int32_t) t);
+            sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+            for (int64_t t : o.tokens) sfx->append((int32_t) t);
+            for (int64_t t : produced) sfx->append((int32_t) t);
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
@@ -249,9 +250,9 @@ int decode(Context& context) {
             if (first_window) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
-            if (o.suffix_draft > 0 && !first_window) {
-                const int k = sfx.propose(o.spec - 1, sbuf.data());
-                sfx_match = sfx.last_match();
+            if (sfx && !first_window) {
+                const int k = sfx->propose(o.spec - 1, sbuf.data());
+                sfx_match = sfx->last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
                     const basalt::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
@@ -310,7 +311,7 @@ int decode(Context& context) {
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < o.max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
-                if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
+                if (sfx) sfx->append(outv[(size_t) i]);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
             }
             if (eos) {

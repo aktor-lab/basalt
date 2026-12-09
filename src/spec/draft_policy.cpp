@@ -1,5 +1,6 @@
 // src/spec/draft_policy.cpp - see include/basalt/spec/draft_policy.hpp.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 
@@ -130,6 +131,54 @@ DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int loo
     p.t = window(chance, n);
     if (lookup_k <= 0) return p;
     return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match);
+}
+
+DraftPolicy::Pick DraftPolicy::choose_for(int t_drafter, const float* chance, int n, int lookup_k, int match) const {
+    Pick p;
+    p.t = std::clamp(t_drafter, 1, max_t_);
+    if (lookup_k <= 0) return p;
+    const int eval_t = (chance != nullptr && n > 0) ? std::min(p.t, n + 1) : 1;
+    const double tok = eval_t > 1 ? drafter_tokens(chance, eval_t) : 1.0;
+    return lookup_over(p.t, tok / cost_ms(p.t), lookup_k, match);
+}
+
+bool DraftPolicy::should_skip_drafter(int max_k, int pre_k, int pre_match) const {
+    if (max_k <= 0 || pre_k <= 0) return false;
+    const int need_k = std::min(max_k, SuffixDrafter::LONG_ORDER);
+    if (need_k < 4 || pre_k < need_k) return false;
+    const double q = lookup_rate(pre_match);
+    if (pre_match >= 2 * SuffixDrafter::LONG_ORDER && q >= 0.85) return true;
+    if (pre_match >= SuffixDrafter::LONG_ORDER && q >= 0.88) return true;
+    return false;
+}
+
+int DraftPolicy::hybrid_splice(const SuffixDrafter& sfx, int max_k, int base_k, int32_t* drafts, float* conf,
+                               int& n_draft, int* tail_match_out) const {
+    if (tail_match_out != nullptr) *tail_match_out = 0;
+    if (drafts == nullptr || conf == nullptr || max_k <= 1 || n_draft <= 0) return 0;
+    const int cap_k = std::min(max_k, kMaxT - 1);
+    const int prefix = std::clamp(base_k, 0, std::min(n_draft, cap_k));
+    if (prefix <= 0 || prefix >= cap_k) return 0;
+    // Require a confident prefix before splicing a suffix continuation after it.
+    double joint = 1.0;
+    for (int i = 0; i < prefix; ++i) joint *= std::clamp((double) conf[i], 0.0, 1.0);
+    if (joint < 0.60) return 0;
+    int32_t ext_buf[kMaxT] = {};
+    int tail_match = 0;
+    const int ext = sfx.propose_after(drafts, (size_t) prefix, cap_k - prefix, ext_buf, &tail_match);
+    if (ext <= 0) return 0;
+    const int min_tail = prefix >= 4 ? 6 : SuffixDrafter::LONG_ORDER;
+    if (tail_match < min_tail) return 0;
+    const double q = lookup_rate(tail_match);
+    // When replacing a full-block drafter tail (prefix < n_draft), only splice if lookup beats the drafter at prefix.
+    if (prefix < n_draft && q <= std::clamp((double) conf[prefix], 0.0, 1.0)) return 0;
+    for (int j = 0; j < ext; ++j) {
+        drafts[prefix + j] = ext_buf[j];
+        conf[prefix + j] = (float) q;
+    }
+    n_draft = prefix + ext;
+    if (tail_match_out != nullptr) *tail_match_out = tail_match;
+    return ext;
 }
 
 double DraftPolicy::drafter_tokens(const float* chance, int t) const {

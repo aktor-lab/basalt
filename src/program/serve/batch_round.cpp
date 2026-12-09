@@ -78,8 +78,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.match = sl.sfx->last_match();
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+            const basalt::spec::DraftPolicy::Pick pk =
+                is_tree ? bpolicy->choose(w.T, k, w.match)
+                : own > 0 ? bpolicy->choose_for(w.T, sl.dprob, std::min(sl.n_dr, most - 1), k, w.match)
+                          : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
@@ -252,9 +254,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+        const int max_k = s.max_window() - 1;
+        const int k = sl.sfx->propose(max_k, sl.sbuf);
         const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+        if (bpolicy->should_skip_drafter(max_k, k, m))
             w.want = 0;
     }
     w.drafting = false;
@@ -330,28 +333,20 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
-            double joint = 1.0;
-            for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
-            if (joint >= 0.60) {
-                int tail_match = 0;
-                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) bpolicy->lookup_rate(tail_match);
-                    for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
-                    sl.n_dr += ext;
-                }
-            }
-        }
-        if (w.solo) {
-            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-            else bpolicy->observe_window(w.chance, T, a, ms);
-        } else if (!w.from_sfx) {
-            bpolicy->observe_chances(w.chance, T, a);
+        if (lone_round && sl.sfx && sl.n_dr > 0 && !(sl.dprob[0] > 1.5f)) {
+            const int own = s.own_window(sl.dprob, sl.n_dr);
+            const int base_k = own > 0 ? std::min(sl.n_dr, own - 1) : std::min(sl.n_dr, bpolicy->window(sl.dprob, sl.n_dr) - 1);
+            bpolicy->hybrid_splice(*sl.sfx, max_n, base_k, sl.dr, sl.dprob, sl.n_dr);
         }
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
+    }
+    if (w.solo) {
+        const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
+        if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+        else bpolicy->observe_window(w.chance, T, a, ms);
+    } else if (!w.from_sfx) {
+        bpolicy->observe_chances(w.chance, T, a);
     }
     if (!basalt::core::diagnostics().draft_log.empty()) {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");

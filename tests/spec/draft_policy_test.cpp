@@ -18,6 +18,7 @@
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
 #include <random>
@@ -217,6 +218,48 @@ int run_draft_policy_test() {
             same = same && x.lookup == y.lookup && x.t == y.t;
         }
         check(same, "untimed: the picks do not depend on the round times");
+    }
+    {   // choose_for: calibrated drafter vs lookup (high-conf cold prompt keeps drafter; low-conf copy-paste picks lookup)
+        DraftPolicy p(8, 0.03, false);
+        const float hi[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        const DraftPolicy::Pick cold = p.choose_for(8, hi, 7, 7, 3);
+        check(!cold.lookup && cold.t == 8, "choose_for: high-conf drafter rejects weak 3-tok suffix match");
+        const float lo[7] = {0.55f, 0.45f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f};
+        const DraftPolicy::Pick copy = p.choose_for(3, lo, 7, 7, 16);
+        check(copy.lookup && copy.t >= 6, "choose_for: low-conf drafter yields to strong 16-tok suffix match");
+    }
+    {   // should_skip_drafter: works for 8-row verifier (max_k=7 < LONG_ORDER=8) and backs off after a miss
+        DraftPolicy p(8, 0.03, false);
+        check(p.should_skip_drafter(7, 7, 8), "should_skip_drafter: triggers at max_k=7 on 8-tok match");
+        check(p.should_skip_drafter(7, 7, 16), "should_skip_drafter: triggers at max_k=7 on 16-tok match");
+        check(!p.should_skip_drafter(7, 3, 16), "should_skip_drafter: requires full window proposal");
+        check(!p.should_skip_drafter(7, 7, 5), "should_skip_drafter: ignores short match");
+        p.observe(true, 8, 0, 8, 20.0);
+        check(!p.should_skip_drafter(7, 7, 8), "should_skip_drafter: backs off after failed 8-tok lookup");
+    }
+    {   // hybrid_splice: splices suffix continuation onto a confident block-drafter prefix when tail confidence drops
+        DraftPolicy p(8, 0.03, false);
+        basalt::spec::SuffixDrafter sfx(3, 64, 1024);
+        const int32_t prompt[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 100, 101, 102, 103, 104, 105};
+        sfx.append(prompt, std::size(prompt));
+        const int32_t cur_tail[] = {10, 11, 12, 13, 14, 15};
+        sfx.append(cur_tail, std::size(cur_tail));
+        int32_t dr[7] = {16, 17, 99, 98, 97, 96, 95};
+        float cf[7] = {0.95f, 0.92f, 0.30f, 0.20f, 0.15f, 0.10f, 0.10f};
+        int n_dr = 7, tm = 0;
+        const int ext = p.hybrid_splice(sfx, 7, 2, dr, cf, n_dr, &tm);
+        check(ext == 5 && n_dr == 7 && tm == 8 && dr[2] == 18 && dr[6] == 22 && cf[2] >= 0.85f,
+              "hybrid_splice: splices verbatim continuation onto confident 2-tok block-drafter prefix");
+        int32_t dr2[7] = {16, 17, 99, 98, 97, 96, 95};
+        float cf2[7] = {0.95f, 0.92f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+        int n_dr2 = 7;
+        check(p.hybrid_splice(sfx, 7, 2, dr2, cf2, n_dr2) == 0 && dr2[2] == 99,
+              "hybrid_splice: keeps drafter tail when drafter confidence >= lookup rate");
+        int32_t dr3[7] = {500, 501, 502, 503, 504, 505, 506};
+        float cf3[7] = {0.95f, 0.92f, 0.30f, 0.20f, 0.15f, 0.10f, 0.10f};
+        int n_dr3 = 7;
+        check(p.hybrid_splice(sfx, 7, 2, dr3, cf3, n_dr3) == 0 && dr3[2] == 502,
+              "hybrid_splice: leaves cold-prompt drafts untouched");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

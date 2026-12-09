@@ -867,9 +867,10 @@ public:
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
         const int own = rt_.session().own_window(conf_.data(), n_draft_);
-        const basalt::spec::DraftPolicy::Pick pk = (own > 0 || is_tree)
-                                                       ? rt_.policy->choose(T, k, sfx_match)
-                                                       : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        const basalt::spec::DraftPolicy::Pick pk =
+            is_tree ? rt_.policy->choose(T, k, sfx_match)
+            : own > 0 ? rt_.policy->choose_for(T, conf_.data(), n_draft_, k, sfx_match)
+                      : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -973,9 +974,9 @@ public:
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
-            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+            const int max_k = max_window() - 1;
+            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_k, sbuf_.data(), &pre_match);
+            if (rt_.policy->should_skip_drafter(max_k, pre_k, pre_match)) {
                 after_launch();
                 return true;
             }
@@ -1000,21 +1001,13 @@ public:
             return false;
         }
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
-            double joint = 1.0;
-            for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            if (joint >= 0.60) {
-                int tail_match = 0;
-                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
-                                                       drafts_.data() + n_draft_, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) rt_.policy->lookup_rate(tail_match);
-                    for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
-                    n_draft_ += ext;
-                    hybrid_drafts_ = true;
-                }
-            }
+        // extend (or splice onto the confident prefix of a block drafter) up to max_window() - 1 using the suffix index.
+        if (rt_.sfx && ppl == nullptr && n_draft_ > 0 && !(conf_[0] > 1.5f)) {
+            const int max_k = max_window() - 1;
+            const int own = rt_.session().own_window(conf_.data(), n_draft_);
+            const int base_k = own > 0 ? std::min(n_draft_, own - 1) : std::min(n_draft_, rt_.policy->window(conf_.data(), n_draft_) - 1);
+            if (rt_.policy->hybrid_splice(*rt_.sfx, max_k, base_k, drafts_.data(), conf_.data(), n_draft_) > 0)
+                hybrid_drafts_ = true;
         }
         return true;
     }

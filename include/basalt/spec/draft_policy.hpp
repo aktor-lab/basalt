@@ -27,8 +27,11 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
+
+class SuffixDrafter;
 
 class DraftPolicy {
 public:
@@ -57,6 +60,17 @@ public:
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
     Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
+    /// A drafter that chose its own window `t_drafter` with stated chances `chance[0..n)` against a lookup proposal:
+    /// compares lookup tok/ms against the drafter's calibrated expected tokens at `t_drafter` (instead of MTP's EMA).
+    Pick choose_for(int t_drafter, const float* chance, int n, int lookup_k, int match) const;
+    /// Whether a lookup proposal at the new tail (`pre_k` tokens behind a `pre_match`-token match, capped at `max_k`)
+    /// is strong enough to skip launching the GPU drafter for the next round.
+    bool should_skip_drafter(int max_k, int pre_k, int pre_match) const;
+    /// Hybrid drafter -> suffix splice: given drafter proposals `drafts[0..n_draft)` with confidences `conf[0..n_draft)`
+    /// and the drafter's own confident prefix length `base_k`, appends or replaces the low-confidence tail with a suffix
+    /// continuation up to `max_k`. Returns the number of suffix tokens spliced (0 if unchanged).
+    int hybrid_splice(const SuffixDrafter& sfx, int max_k, int base_k, int32_t* drafts, float* conf,
+                      int& n_draft, int* tail_match_out = nullptr) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
