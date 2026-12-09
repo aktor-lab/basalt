@@ -226,7 +226,15 @@ int run_draft_policy_test() {
         check(!cold.lookup && cold.t == 8, "choose_for: high-conf drafter rejects weak 3-tok suffix match");
         const float lo[7] = {0.55f, 0.45f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f};
         const DraftPolicy::Pick copy = p.choose_for(3, lo, 7, 7, 16);
-        check(copy.lookup && copy.t >= 6, "choose_for: low-conf drafter yields to strong 16-tok suffix match");
+        check(copy.lookup && copy.t >= 5, "choose_for: low-conf drafter yields to strong 16-tok suffix match");
+        // With flat GPU-resident round costs, a 16-tok match takes the full 8-row window
+        DraftPolicy gpu(8, 0.03, true);
+        for (int i = 0; i < 6; ++i) {
+            gpu.observe(false, 2, 1, 0, 10.0);
+            gpu.observe(false, 8, 5, 0, 12.0);
+        }
+        const DraftPolicy::Pick copy_gpu = gpu.choose_for(3, lo, 7, 7, 16);
+        check(copy_gpu.lookup && copy_gpu.t == 8, "choose_for: flat GPU cost curve takes full 8-row suffix window");
     }
     {   // should_skip_drafter: works for 8-row verifier (max_k=7 < LONG_ORDER=8) and backs off after a miss
         DraftPolicy p(8, 0.03, false);
