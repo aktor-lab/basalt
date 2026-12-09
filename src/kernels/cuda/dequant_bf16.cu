@@ -166,6 +166,123 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
     }
 }
 
+__device__ __forceinline__ uint32_t load_u32_even_smem(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
+}
+
+template <typename T>
+__device__ __forceinline__ uint16_t cvt_q6k_16(float v);
+
+template <>
+__device__ __forceinline__ uint16_t cvt_q6k_16<uint16_t>(float v) { return f2bf(v); }
+
+template <>
+__device__ __forceinline__ uint16_t cvt_q6k_16<H16>(float v) { return __half_as_ushort(__float2half_rn(v)); }
+
+template <typename T>
+__device__ __forceinline__ void store_8_q6k(uint32_t ql0, uint32_t ql1, uint32_t qh0, uint32_t qh1,
+                                            int ql_shift, int qh_shift, float dl, T* out_lane) {
+    const uint32_t q4_0 = ((ql0 >> ql_shift) & 0x0F0F0F0Fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+    const uint32_t q4_1 = ((ql1 >> ql_shift) & 0x0F0F0F0Fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+    if constexpr (sizeof(T) == 2) {
+        auto pack2 = [&](uint32_t q4, int s0, int s1) -> uint32_t {
+            const float v0 = dl * (float) ((int) ((q4 >> s0) & 0xFFu) - 32);
+            const float v1 = dl * (float) ((int) ((q4 >> s1) & 0xFFu) - 32);
+            return (uint32_t) cvt_q6k_16<T>(v0) | ((uint32_t) cvt_q6k_16<T>(v1) << 16);
+        };
+        uint4 packed;
+        packed.x = pack2(q4_0, 0, 8);
+        packed.y = pack2(q4_0, 16, 24);
+        packed.z = pack2(q4_1, 0, 8);
+        packed.w = pack2(q4_1, 16, 24);
+        *reinterpret_cast<uint4*>(out_lane) = packed;
+    } else {
+        float4 f0, f1;
+        f0.x = dl * (float) ((int) ((q4_0 >> 0) & 0xFFu) - 32);
+        f0.y = dl * (float) ((int) ((q4_0 >> 8) & 0xFFu) - 32);
+        f0.z = dl * (float) ((int) ((q4_0 >> 16) & 0xFFu) - 32);
+        f0.w = dl * (float) ((int) ((q4_0 >> 24) & 0xFFu) - 32);
+        f1.x = dl * (float) ((int) ((q4_1 >> 0) & 0xFFu) - 32);
+        f1.y = dl * (float) ((int) ((q4_1 >> 8) & 0xFFu) - 32);
+        f1.z = dl * (float) ((int) ((q4_1 >> 16) & 0xFFu) - 32);
+        f1.w = dl * (float) ((int) ((q4_1 >> 24) & 0xFFu) - 32);
+        float4* dst = reinterpret_cast<float4*>(out_lane);
+        dst[0] = f0;
+        dst[1] = f1;
+    }
+}
+
+// Warp-cooperative Q6_K super-block dequantization: 8 warps (256 threads) per CTA cooperatively
+// load 8 contiguous 210-byte super-blocks (1680 B = 105 uint4) via coalesced 128-bit LDG into
+// 1.7 KiB SMEM, then each lane unpacks 8 contiguous elements and writes coalesced 128-bit STG.
+template <typename T>
+__global__ void dequant_q6k_cta_smem(const uint8_t* __restrict__ base_blocks, int64_t total_blocks,
+                                     T* __restrict__ out) {
+    __shared__ __align__(16) uint8_t smem[1696];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t sb0 = (int64_t) blockIdx.x << 3;
+    const int64_t rem = total_blocks - sb0;
+    if (rem <= 0) return;
+
+    const uint8_t* tile_src = base_blocks + sb0 * 210;
+    const int gi = lane >> 2;
+    const int n = gi >> 2;
+    const int qu = gi & 3;
+    const int l0 = (lane & 3) * 8;
+    const int is = (lane & 2) >> 1;
+    const int ql_off = 64 * n + ((qu & 1) ? 32 : 0) + l0;
+    const int qh_off = 128 + 32 * n + l0;
+    const int sc_off = 192 + 8 * n + 2 * qu + is;
+    const int ql_shift = (qu >> 1) * 4;
+    const int qh_shift = qu * 2;
+
+    if (rem >= 8) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(tile_src);
+        const int mis = (int) (addr & 15u);
+        if (mis == 0) {
+            if (tid < 105) {
+                reinterpret_cast<uint4*>(smem)[tid] = reinterpret_cast<const uint4*>(tile_src)[tid];
+            }
+        } else {
+            const uint4* aligned_src = reinterpret_cast<const uint4*>(addr & ~uintptr_t(15));
+            if (tid < 106) {
+                reinterpret_cast<uint4*>(smem)[tid] = aligned_src[tid];
+            }
+        }
+        __syncthreads();
+
+        const uint8_t* sb_ptr = smem + mis + warp * 210;
+        const uint32_t ql0 = load_u32_even_smem(sb_ptr + ql_off);
+        const uint32_t ql1 = load_u32_even_smem(sb_ptr + ql_off + 4);
+        const uint32_t qh0 = load_u32_even_smem(sb_ptr + qh_off);
+        const uint32_t qh1 = load_u32_even_smem(sb_ptr + qh_off + 4);
+        const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(sb_ptr + 208)));
+        const float dl = d * (float) (*reinterpret_cast<const int8_t*>(sb_ptr + sc_off));
+        store_8_q6k<T>(ql0, ql1, qh0, qh1, ql_shift, qh_shift, dl, out + (sb0 + warp) * 256 + lane * 8);
+    } else {
+        const int total_u16 = (int) (rem * 105);
+        const uint16_t* src16 = reinterpret_cast<const uint16_t*>(tile_src);
+        uint16_t* dst16 = reinterpret_cast<uint16_t*>(smem);
+        for (int i = tid; i < total_u16; i += 256) dst16[i] = src16[i];
+        __syncthreads();
+
+        if (warp < rem) {
+            const uint8_t* sb_ptr = smem + warp * 210;
+            const uint32_t ql0 = load_u32_even_smem(sb_ptr + ql_off);
+            const uint32_t ql1 = load_u32_even_smem(sb_ptr + ql_off + 4);
+            const uint32_t qh0 = load_u32_even_smem(sb_ptr + qh_off);
+            const uint32_t qh1 = load_u32_even_smem(sb_ptr + qh_off + 4);
+            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(sb_ptr + 208)));
+            const float dl = d * (float) (*reinterpret_cast<const int8_t*>(sb_ptr + sc_off));
+            store_8_q6k<T>(ql0, ql1, qh0, qh1, ql_shift, qh_shift, dl, out + (sb0 + warp) * 256 + lane * 8);
+        }
+    }
+}
+
 // One thread per 32-value group.  VEC: the group's outputs are collected in registers and written as 16-byte stores
 // (the destination is 16-byte aligned and a group is 32 values), instead of 32 scalar stores.
 template <int TYPE, typename T, bool VEC>
@@ -230,7 +347,15 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 11: DEQUANT_CASE(11);
     case 12: DEQUANT_CASE(12);
     case 13: DEQUANT_CASE(13);
-    case 14: DEQUANT_CASE(14);
+    case 14:
+        if (vec) {
+            const int64_t total_blocks = rows * (cols / 256);
+            const unsigned q6k_grid = (unsigned) ((total_blocks + 7) >> 3);
+            dequant_q6k_cta_smem<T><<<q6k_grid, 256, 0, st>>>(p + row0 * row_bytes, total_blocks, out);
+        } else {
+            dequant_kernel<14, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+        }
+        break;
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);
     case 42: DEQUANT_CASE(42);
