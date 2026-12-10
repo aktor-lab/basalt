@@ -3,6 +3,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_nvfp4.hpp"
+#include "basalt/models/qwen4exp/decode/lora.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -153,6 +154,7 @@ struct Context {
     basalt::model::StageTuner* split_tuner = nullptr;
     int* split_stages = nullptr;
     int64_t* spec_pos = nullptr;
+    const basalt::models::qwen4exp::LoraPlan* lora = nullptr;
 };
 
 int model(Context& context);

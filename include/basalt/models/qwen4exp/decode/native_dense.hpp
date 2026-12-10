@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -44,16 +45,22 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// Process-wide set of tensor names whose non-Q8_0 matrices (e.g. Q6_K) reserve Q8_0 slab space and
+    /// publish native_type = Q8_0 for load-time LoRA merge; nullptr disables promotion.
+    static void set_promote_q8_0(const std::set<std::string>* names);
     /// A model whose dense index holds `blk.1.ple_key.weight` unquantized serves the PLE from that row, so the key is
     /// taken out of `skip` and `load` does not upload the source tensor over it.  A quantized row leaves `skip`
     /// unchanged.
     static bool keep_unquantized_ple_key(const PackFiles& pack, std::set<std::string>& skip, std::string& err);
     uint64_t weight_bytes() const { return bytes_; }
     size_t tensor_count() const { return weights_.size(); }
+    /// Original file GGUF type for each matrix loaded by `load` (for post-read transforms such as LoRA merge).
+    const std::map<std::string, int>& src_types() const { return src_types_; }
 
 private:
     std::vector<void*> weights_;   // each matrix
     std::vector<void*> allocs_;    // the device allocations holding them
+    std::map<std::string, int> src_types_;
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
 };
