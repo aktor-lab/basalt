@@ -511,6 +511,7 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
     for (int k = 0; k < KT; ++k)
         s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
 // Opt-in B1 L2-strip kernels: 64x32 ST=2 gr_up_mix_l2 (24 KiB SMEM, <=80 regs, 3 CTAs/SM) + zero-spill gr_inj.
 constexpr int UM2_BM = 64, UM2_BD = 32, UM2_BN = HC * UM2_BD, UM2_BK = 32, UM2_ST = 2, UM2_KT = LR / UM2_BK;
 constexpr int UM2_SMEM = UM2_ST * (UM2_BM + UM2_BN) * UM2_BK * 2;
@@ -1119,6 +1120,7 @@ void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void
 void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
     gr_broadcast_bf16_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
     check("gr_broadcast");
+}
 bool gr_up_mix_l2(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
                   float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };

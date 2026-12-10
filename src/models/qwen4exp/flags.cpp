@@ -201,6 +201,19 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
+    const bool p2_on = basalt::core::exp_flag("prefill_p2", 0.0) != 0.0 ||
+                       basalt::core::exp_flag("prefill_w8a8", 0.0) != 0.0 ||
+                       basalt::core::exp_flag("prefill_bf16_gdn", 0.0) != 0.0 ||
+                       basalt::core::exp_flag("prefill_bf16_hc", 0.0) != 0.0 ||
+                       basalt::core::exp_flag("prefill_bf16_dm", 0.0) != 0.0 ||
+                       basalt::core::exp_flag("prefill_hc_i8", 0.0) != 0.0;
+    if (p2_on) {
+        if (o.deterministic_parity || o.diag_fixed_experts || !o.spec_oracle.empty()) {
+            basalt::log::error("basalt generate", "--exp prefill_p2=1 is incompatible with exact parity modes");
+            return 2;
+        }
+        o.lossy.push_back({"prefill_p2=1", "W8A8 INT8 TC + BF16 m.Rb/m.Dm/GDN prefill pipeline (B1 fast-lossy)"});
+    }
     if (basalt::core::exp_flag("prefill_l2_strip", 0.0) != 0.0) {
         if (o.deterministic_parity || o.diag_fixed_experts || !o.spec_oracle.empty()) {
             basalt::log::error("basalt generate", "--exp prefill_l2_strip=1 is incompatible with exact parity modes");

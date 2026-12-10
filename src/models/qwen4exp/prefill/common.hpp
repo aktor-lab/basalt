@@ -75,7 +75,7 @@ constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 inline bool prefill_p2_on() {
-    static const bool v = basalt::core::exp_flag("prefill_p2", 1.0) != 0.0;
+    static const bool v = basalt::core::exp_flag("prefill_p2", 0.0) != 0.0;
     return v;
 }
 inline bool prefill_w8a8_on() {
