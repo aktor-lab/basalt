@@ -6,6 +6,11 @@
 
 namespace basalt::models::qwen4exp {
 
+struct LoraSpec {
+    std::string dir;
+    float scale = 1.0f;
+};
+
 struct Options : CommonOptions {
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
@@ -127,6 +132,8 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// Load-time PEFT LoRA adapters merged into native dense projections before graphs are captured (--lora DIR[:SCALE]).
+    std::vector<LoraSpec> lora_adapters;
 };
 
 }  // namespace basalt::models::qwen4exp

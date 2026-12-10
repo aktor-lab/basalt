@@ -3,8 +3,10 @@
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -98,6 +100,33 @@ bool hc8_widen_into(PromptStage& st, const uint8_t* w_at, const std::set<std::st
                 const float sc = basalt::fp16_to_fp32(s[(size_t) row * c->srow + k / kGroup]);
                 out[(size_t) row * c->cols + k] = basalt::kernels::bf16_from_f32((float) q[(size_t) row * c->cols + k] * sc);
             }
+    }
+    return true;
+}
+
+bool lora_copy_into_stage(PromptStage& st, const basalt::core::WeightTable& main_wt, const uint8_t* w_at,
+                          const LoraPlan& lora, std::string& e) {
+    const basalt::core::OnDevice on0(0);
+    for (const std::string& n : lora.target_names()) {
+        const basalt::core::WeightRef* r = st.wt.find(n);
+        if (r == nullptr || r->native_data == nullptr) continue;
+        const basalt::core::WeightRef* src = main_wt.find(n);
+        if (src == nullptr || src->native_data == nullptr || src->native_type != r->native_type ||
+            src->ne0 != r->ne0 || src->ne1 != r->ne1) {
+            e = "prompt split: missing CUDA0 LoRA-merged matrix " + n;
+            return false;
+        }
+        const size_t bytes = basalt::kernels::native_mmvq_weight_bytes(r->native_type, (int) r->ne0, (int) r->ne1);
+        const uint8_t* at = (const uint8_t*) r->native_data;
+        if (at < w_at || at + bytes > w_at + st.image_bytes) {
+            e = "prompt split: LoRA target outside stage image: " + n;
+            return false;
+        }
+        if (const cudaError_t ce = basalt::core::device_copy(st.image + (at - w_at), src->native_data, bytes,
+                                                             cudaMemcpyDeviceToHost); ce != cudaSuccess) {
+            e = "prompt split: LoRA D2H copy failed for " + n + ": " + cudaGetErrorString(ce);
+            return false;
+        }
     }
     return true;
 }
@@ -315,6 +344,10 @@ int prompt_split(Context& context) {
             // the file's bf16, so that its layers read the prompt as the main card would (bitwise)
             if (!hc8_names.empty())
                 stage_after.push_back([&st, w_at, &hc8_names](std::string& e) { return hc8_widen_into(st, w_at, hc8_names, e); });
+            if (context.lora != nullptr)
+                stage_after.push_back([&st, w_at, &wt = *context.wt, lora = context.lora](std::string& e) {
+                    return lora_copy_into_stage(st, wt, w_at, *lora, e);
+                });
             continue;
         }
         (void) cudaGetLastError();

@@ -19,6 +19,12 @@
 namespace basalt::core {
 namespace {
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
+const std::set<std::string>* g_promote_q8_0 = nullptr;
+int effective_type(const basalt::TensorInfo& tensor) {
+    if (g_promote_q8_0 != nullptr && g_promote_q8_0->count(tensor.name) > 0 && tensor.type != 8)
+        return 8;   // promote patched Q6_K / narrower native matrices to Q8_0 upfront
+    return (int) tensor.type;
+}
 bool in_range(const std::string& name) {
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
@@ -42,7 +48,9 @@ struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
     WeightRef* ref;
-    int type;
+    std::string name;
+    int src_type;
+    int dst_type;
     uint64_t bytes;
     void* data;       // inside the slab, or the owned allocation below when the slab ran out
     DevicePtr owned;
@@ -83,7 +91,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                out += basalt::kernels::native_mmvq_weight_bytes(effective_type(tensor), (int) tensor.shape[0],
                                                                  (int) tensor.shape[1]);
             }
         }
@@ -106,7 +114,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(effective_type(tensor), (int) tensor.shape[0],
                                                                                  (int) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
@@ -121,6 +129,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+void NativeDense::set_promote_q8_0(const std::set<std::string>* names) { g_promote_q8_0 = names; }
 bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::string>& skip, std::string& err) {
     const std::string key = "blk.1.ple_key.weight";
     if (!skip.count(key)) return true;
@@ -259,8 +268,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
+                const int src_type = (int) tensor.type;
+                const int dst_type = effective_type(tensor);
+                const auto src_bytes = basalt::kernels::native_mmvq_weight_bytes(
+                    src_type, (int) ref.ne0, (int) ref.ne1);
                 const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                    dst_type, (int) ref.ne0, (int) ref.ne1);
+                if (src_bytes > bytes) {
+                    err = "native dense: promoted buffer smaller than source for " + tensor.name;
+                    return false;
+                }
                 void* where = nullptr;
                 DevicePtr own;
                 if (slab_base != nullptr && slab_used + bytes <= slab_bytes) {
@@ -281,13 +298,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 LoadItem it;
                 it.file = file_plan.file(gguf.path());
                 it.off = gguf.data_start() + tensor.offset;
-                it.bytes = bytes;
+                it.bytes = src_bytes;
                 it.dev = where;
                 it.device = load_dev;
                 file_plan.add(it);
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
+                pending.push_back(Pending{&ref, tensor.name, src_type, dst_type, bytes, where, std::move(own)});
             }
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
@@ -304,8 +321,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         weights_.reserve(pending.size());
         for (auto& item : pending) {
             item.ref->native_data = item.data;
-            item.ref->native_type = item.type;
+            item.ref->native_type = item.dst_type;
             item.ref->native_q8_1 = scratch.get();
+            src_types_[item.name] = item.src_type;
             weights_.push_back(item.data);
             if (item.owned) allocs_.push_back(item.owned.release());
         }
