@@ -129,6 +129,13 @@ int weights(Context& context) {
         basalt::log::info("basalt generate", "%zu native projection matrices, %.2f MiB of weights, in %.1f s",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
+    if (context.lora != nullptr) {
+        const int lo0 = 0;
+        const int hi0 = *context.stage_trim ? (int) (*context.split_at)[0] : -1;
+        context.reads->after_reads([&wt, &native_dense, lora = context.lora, lo0, hi0](std::string& e) {
+            return lora->apply_device(wt, native_dense.src_types(), 0, lo0, hi0, e);
+        });
+    }
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement
     // needs the unfused layout of R.

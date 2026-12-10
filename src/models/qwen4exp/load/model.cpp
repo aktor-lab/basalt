@@ -56,6 +56,19 @@ int model(Context& context) {
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
     }
+    basalt::models::qwen4exp::LoraPlan lora_plan;
+    struct PromoteQ8Guard {
+        bool active = false;
+        ~PromoteQ8Guard() { if (active) basalt::core::NativeDense::set_promote_q8_0(nullptr); }
+    } promote_q8_guard;
+    if (!o.lora_adapters.empty()) {
+        if (!lora_plan.open(o.lora_adapters, g, err)) {
+            basalt::log::error("basalt lora", "%s", err.c_str());
+            return 2;
+        }
+        basalt::core::NativeDense::set_promote_q8_0(&lora_plan.target_names());
+        promote_q8_guard.active = true;
+    }
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
     basalt::core::Loader loader;
@@ -157,6 +170,7 @@ int model(Context& context) {
     context.profile = &profile;
     context.peer_hot_share = &peer_hot_share;
     context.profile_loaded = &profile_loaded;
+    context.lora = lora_plan.empty() ? nullptr : &lora_plan;
     return layer_plan(context);
 }
 

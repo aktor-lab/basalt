@@ -105,6 +105,13 @@ int sessions(Context& context) {
                          err.c_str());
             return 1;
         }
+        if (context.lora != nullptr) {
+            const int lb_s = stage_trim ? (int) split_at[i] : 0;
+            const int le_s = stage_trim ? (int) (i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers) : -1;
+            context.reads->after_reads([&st, lora = context.lora, lb_s, le_s](std::string& e) {
+                return lora->apply_device(st.wt, st.dense.src_types(), st.dev, lb_s, le_s, e);
+            });
+        }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());

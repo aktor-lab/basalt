@@ -6,6 +6,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
+#include "basalt/models/qwen4exp/decode/lora.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
@@ -104,6 +105,15 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             }
             o.cvec_files.push_back({item.substr(0, colon), sc});
         }
+    }
+    else if (a == "--lora") {
+        LoraSpec spec;
+        std::string lerr;
+        if (!parse_lora_spec(args.next("--lora"), spec, lerr)) {
+            basalt::log::error("basalt", "--lora: %s", lerr.c_str());
+            { code = 2; return true; }
+        }
+        o.lora_adapters.push_back(std::move(spec));
     }
     else if (a == "--control-vector-layer-range") {
         o.cvec_first = std::atoi(args.next("--control-vector-layer-range"));
