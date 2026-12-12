@@ -25,6 +25,19 @@ bool Prefill::Run::execute() {
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
+    // Drain prefill streams on any early return (cancel or error) after Chunk tears down its
+    // issuer/stager and while OnDevice is still active, so borrowed cache slots are idle before
+    // the caller refills them. Disarmed once finish() synchronizes on the normal path.
+    struct StreamDrain {
+        Impl& m;
+        bool active = true;
+        ~StreamDrain() {
+            if (!active) return;
+            if (m.cs) cudaStreamSynchronize(m.cs);
+            if (m.copy) cudaStreamSynchronize(m.copy);
+            if (m.cpu_s) cudaStreamSynchronize(m.cpu_s);
+        }
+    } drain{m};
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);
@@ -39,7 +52,9 @@ bool Prefill::Run::execute() {
         if (flow < 0) return false;
         if (flow > 0) break;
     }
-    return finish();
+    const bool ok = finish();
+    if (ok) drain.active = false;
+    return ok;
 }
 
 bool Prefill::Run::finish() {
