@@ -125,13 +125,11 @@ constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 3
 constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
 static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
 
-__device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
-    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+__device__ __forceinline__ void um_cp16_sa(uint32_t sa, const void* gmem, bool valid) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
 }
 __device__ __forceinline__ void um_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
-    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+__device__ __forceinline__ void um_ldsm4_sa(uint32_t (&r)[4], uint32_t sa) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
@@ -142,6 +140,27 @@ __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], ui
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+template <class RT>
+struct UmRaw4;
+template <>
+struct UmRaw4<uint16_t> {
+    using type = uint2;
+    __device__ __forceinline__ static type load_cs(const uint16_t* p) {
+        return __ldcs(reinterpret_cast<const uint2*>(p));
+    }
+    __device__ __forceinline__ static float4 unpack(type u) {
+        return make_float4(bfv((uint16_t) (u.x & 0xffffu)), bfv((uint16_t) (u.x >> 16)),
+                           bfv((uint16_t) (u.y & 0xffffu)), bfv((uint16_t) (u.y >> 16)));
+    }
+};
+template <>
+struct UmRaw4<float> {
+    using type = float4;
+    __device__ __forceinline__ static type load_cs(const float* p) {
+        return __ldcs(reinterpret_cast<const float4*>(p));
+    }
+    __device__ __forceinline__ static float4 unpack(type u) { return u; }
+};
 // a tile row (UM_BK bf16) is four 16-byte chunks, the chunk index XORed with the row's bits 1-2 so that the eight rows
 // of an ldmatrix read sit in distinct banks
 __device__ __forceinline__ int um_at(int row, int chunk) { return row * UM_BK + ((chunk ^ ((row >> 1) & 3)) << 3); }
@@ -156,20 +175,24 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     const int wm = warp & 3, wn = warp >> 2;          // a warp: 32 tokens x 16 columns d, all HC streams
     const int64_t t0 = bm * UM_BM;
     const int d0 = bd * UM_BD;
-    uint16_t* As = smem;                              // [UM_ST][UM_BM][UM_BK]: lo16 rows
-    uint16_t* Bs = smem + UM_ST * UM_BM * UM_BK;      // [UM_ST][UM_BN][UM_BK]: row c * UM_BD + j = w_up row c * N + d0 + j
+    const uint32_t as_base = (uint32_t) __cvta_generic_to_shared(smem);
+    const uint32_t bs_base = as_base + (uint32_t) (UM_ST * UM_BM * UM_BK * 2);
     auto load = [&](int st, int kt) {
+        const uint32_t a_st = as_base + (uint32_t) (st * UM_BM * UM_BK * 2);
+        const uint32_t b_st = bs_base + (uint32_t) (st * UM_BN * UM_BK * 2);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int id = tid + i * 256, row = id >> 2, ch = id & 3;
             const bool ok = t0 + row < T;
-            um_cp16(As + st * UM_BM * UM_BK + um_at(row, ch), lo16 + (ok ? (t0 + row) * LR : 0) + kt * UM_BK + ch * 8, ok);
+            um_cp16_sa(a_st + (uint32_t) (um_at(row, ch) * 2),
+                       lo16 + (ok ? (t0 + row) * LR : 0) + kt * UM_BK + ch * 8, ok);
         }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int id = tid + i * 256, row = id >> 2, ch = id & 3;
-            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
-            um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
+            const int wr = (row / UM_BD) * N + d0 + (row % UM_BD);
+            um_cp16_sa(b_st + (uint32_t) (um_at(row, ch) * 2),
+                       w_up + (int64_t) wr * LR + kt * UM_BK + ch * 8, true);
         }
         um_commit();
     };
@@ -197,59 +220,90 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
         __syncthreads();
         if (kt + UM_ST - 1 < UM_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
         else um_commit();
-        const uint16_t* a_s = As + (kt % UM_ST) * UM_BM * UM_BK;
-        const uint16_t* b_s = Bs + (kt % UM_ST) * UM_BN * UM_BK;
+        const uint32_t a_s = as_base + (uint32_t) ((kt % UM_ST) * UM_BM * UM_BK * 2);
+        const uint32_t b_s = bs_base + (uint32_t) ((kt % UM_ST) * UM_BN * UM_BK * 2);
 #pragma unroll
         for (int kk = 0; kk < UM_BK / 16; ++kk) {
-            uint32_t a[2][4], b[HC][4];
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) um_ldsm4(a[mt], a_s + um_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
-#pragma unroll
-            for (int c = 0; c < HC; ++c)
-                um_ldsm4(b[c], b_s + um_at(c * UM_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+            uint32_t a[2][4];
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt)
+                um_ldsm4_sa(a[mt], a_s + (uint32_t) (um_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)) * 2));
 #pragma unroll
-                for (int c = 0; c < HC; ++c)
+            for (int c = 0; c < HC; ++c) {
+                uint32_t b[4];
+                um_ldsm4_sa(b, b_s + (uint32_t) (um_at(c * UM_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                                       kk * 2 + ((lane >> 3) & 1)) * 2));
 #pragma unroll
-                    for (int db = 0; db < 2; ++db) um_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                for (int mt = 0; mt < 2; ++mt) {
+                    um_mma(acc[mt][c][0], a[mt], b[0], b[1]);
+                    um_mma(acc[mt][c][1], a[mt], b[2], b[3]);
+                }
+            }
         }
     }
-    // the mix: a thread holds tokens g and g + 8 of each 16-token tile and columns 2q, 2q + 1 of each 8-column tile,
-    // for every stream
+    // 1-shuffle warp transpose (pairs q=0<->1 and q=2<->3) + hoisted 4-stream streaming R + w load burst:
+    // each lane holds 4 contiguous columns for full-sector __ldcs/__stcs streaming without evicting w_up/lo16.
     const int g = lane >> 2, q = lane & 3;
+    const bool odd = (q & 1) != 0;
+    const int d = d0 + wn * 16 + (((q & 1) << 3) | ((q & 2) << 1));
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
             const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
-            if (t >= T) continue;
-            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
-            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
-#pragma unroll
-            for (int db = 0; db < 2; ++db) {
-                const int d = d0 + wn * 16 + db * 8 + 2 * q;
-                float s0 = 0.0f, s1 = 0.0f;
+            const bool valid = t < T;
+            float4 r4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            typename UmRaw4<RT>::type r_raw[HC];
+            float4 wv[HC];
+            if (valid) {
+                r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+                const RT* r_base = R + t * D + d;
 #pragma unroll
                 for (int c = 0; c < HC; ++c) {
-                    const float2 r = rv2(R + t * D + c * N + d);
-                    const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
-                    const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;   // gr_norm_kernel's value
-                    s0 = fmaf(x0, sigm(acc[mt][c][db][rh * 2]), s0);
-                    s1 = fmaf(x1, sigm(acc[mt][c][db][rh * 2 + 1]), s1);
+                    r_raw[c] = UmRaw4<RT>::load_cs(r_base + c * N);
+                    wv[c] = *reinterpret_cast<const float4*>(w + c * N + d);
                 }
+            }
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float a0 = acc[mt][c][0][rh * 2];
+                const float a1 = acc[mt][c][0][rh * 2 + 1];
+                const float a2 = acc[mt][c][1][rh * 2];
+                const float a3 = acc[mt][c][1][rh * 2 + 1];
+                const float r0 = __shfl_xor_sync(0xffffffffu, odd ? a0 : a2, 1);
+                const float r1 = __shfl_xor_sync(0xffffffffu, odd ? a1 : a3, 1);
+                if (valid) {
+                    const float4 rv = UmRaw4<RT>::unpack(r_raw[c]);
+                    const float rsc_c = (c == 0) ? r4.x : ((c == 1) ? r4.y : ((c == 2) ? r4.z : r4.w));
+                    s0 = fmaf(rv.x * rsc_c * wv[c].x, sigm(odd ? r0 : a0), s0);
+                    s1 = fmaf(rv.y * rsc_c * wv[c].y, sigm(odd ? r1 : a1), s1);
+                    s2 = fmaf(rv.z * rsc_c * wv[c].z, sigm(odd ? a2 : r0), s2);
+                    s3 = fmaf(rv.w * rsc_c * wv[c].w, sigm(odd ? a3 : r1), s3);
+                }
+            }
+            if (valid) {
                 s0 /= (float) HC;
                 s1 /= (float) HC;
+                s2 /= (float) HC;
+                s3 /= (float) HC;
                 const int64_t i = t * N + d;
-                if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
+                if (mixed) __stcs(reinterpret_cast<float4*>(mixed + i), make_float4(s0, s1, s2, s3));
                 if (mixed16) {
-                    const uint16_t h0 = bf(s0), h1 = bf(s1);
-                    *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) h0 | ((uint32_t) h1 << 16);
-                    if (mixed16_lo)
-                        *reinterpret_cast<uint32_t*>(mixed16_lo + i) =
-                            (uint32_t) bf_lo(s0, h0) | ((uint32_t) bf_lo(s1, h1) << 16);
+                    const uint16_t h0 = bf(s0), h1 = bf(s1), h2 = bf(s2), h3 = bf(s3);
+                    __stcs(reinterpret_cast<uint2*>(mixed16 + i),
+                           make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16)));
+                    if (mixed16_lo) {
+                        __stcs(reinterpret_cast<uint2*>(mixed16_lo + i),
+                               make_uint2((uint32_t) bf_lo(s0, h0) | ((uint32_t) bf_lo(s1, h1) << 16),
+                                          (uint32_t) bf_lo(s2, h2) | ((uint32_t) bf_lo(s3, h3) << 16)));
+                    }
                 }
-                if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
+                if (mixed_h) {
+                    __stcs(reinterpret_cast<uint2*>(mixed_h + i),
+                           make_uint2((uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16),
+                                      (uint32_t) hf(s2) | ((uint32_t) hf(s3) << 16)));
+                }
             }
         }
 }
@@ -1056,8 +1110,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
-    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
-        !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 16) || !al(rs, 16) || !al(w_norm, 16) || !al(mixed, 16) ||
+        !al(mixed16, 8) || !al(mixed_h, 8) || !al(mixed16_lo, 8))
         return false;
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
@@ -1075,8 +1129,8 @@ void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const flo
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
-    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 4) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
-        !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 16) || !al(mixed, 16) ||
+        !al(mixed16, 8) || !al(mixed_h, 8) || !al(mixed16_lo, 8))
         return false;
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
