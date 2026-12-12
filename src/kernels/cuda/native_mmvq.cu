@@ -30,6 +30,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "native_mmvq_wide.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2810,9 +2811,21 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             launch_check();
             return;
         }
+        if (g_multi_exact && n_out > 0 && n_in > 0 &&
+            weights && (reinterpret_cast<std::uintptr_t>(weights) % 4 == 0) &&
+            x_q8_1 && (reinterpret_cast<std::uintptr_t>(x_q8_1) % 4 == 0) &&
+            y && (reinterpret_cast<std::uintptr_t>(y) % 4 == 0) &&
+            stream &&
+            native_mmvq_wide(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            return;
+        }
         const size_t xrow = native_q8_1_bytes(n_in, 1);
         int c0 = 0;
         if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
+            validate_pointer(weights);
+            validate_pointer(x_q8_1);
+            validate_pointer(y);
+            validate_stream(stream);
             const int tiles = ncols / MAX_NCOLS;
             const auto* w = static_cast<const Q6KBlock*>(weights);
             const auto* x = static_cast<const Q81Block*>(x_q8_1);
