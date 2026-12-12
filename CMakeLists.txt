@@ -2410,6 +2410,11 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_route_count_test COMMAND prefill_route_count_test)
   set_tests_properties(prefill_route_count_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # prefill early-return / cancel stream synchronization before borrowed-slot refill
+  add_executable(prefill_cancel_sync_test tests/models/qwen4exp/prefill/prefill_cancel_sync_test.cpp)
+  target_link_libraries(prefill_cancel_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_cancel_sync_test COMMAND prefill_cancel_sync_test)
+  set_tests_properties(prefill_cancel_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the prompt path's buffer layout against its sizing (no device memory), once per expert layout
   add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
   target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
