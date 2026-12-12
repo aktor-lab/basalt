@@ -17,6 +17,7 @@
 #include <cstring>
 #include <type_traits>
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
 
@@ -33,24 +34,34 @@ static_assert(kShapeCount == 3, "each shape runs a copy of this file's code belo
 // the code once for each width it holds: Flash-Next's copy is the code it always had
 #define Q4_NS q4_flash
 #define Q4_SHAPE kFlash
+#define Q4_ENABLE_G8 0
 #include "qsa_prompt_attn_body.inc"
+#undef Q4_ENABLE_G8
 #undef Q4_NS
 #undef Q4_SHAPE
 #define Q4_NS q4_moe
 #define Q4_SHAPE kMoe
+#define Q4_ENABLE_G8 1
 #include "qsa_prompt_attn_body.inc"
+#undef Q4_ENABLE_G8
 #undef Q4_NS
 #undef Q4_SHAPE
 // Qwen4-35B-A3B's query heads is Qwen4-MoE's: it runs that copy
 static_assert(kA3b.heads == kMoe.heads, "the copy kA3bShape dispatches to has its query heads");
 
 // the entry points, to the active shape's copy
-bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream, int64_t dense_n_q) {
     switch (shape_index()) {
-        case kMoeShape: return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
-        case kA3bShape: return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
-        default: return q4_flash::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
+        case kMoeShape: return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream, dense_n_q);
+        case kA3bShape: return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream, dense_n_q);
+        default: return q4_flash::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream, dense_n_q);
     }
+}
+
+bool qsa_prompt_attn_g8_screen(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, int64_t dense_n_q,
+                               int mode, void* stream) {
+    return q4_moe::qsa_prompt_attn_g8_screen(q, pools, ids, steps, cap, s, attn, n_q, dense_n_q, mode, stream);
 }
 
 }  // namespace basalt::kernels

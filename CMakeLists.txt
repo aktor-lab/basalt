@@ -871,6 +871,12 @@ if(BUILD_TESTING)
   target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
   basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
   set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+  add_executable(qsa_prompt_attn_g8_bench tests/models/qwen4exp/kernels/qsa_prompt_attn_g8_bench.cpp)
+  target_include_directories(qsa_prompt_attn_g8_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(qsa_prompt_attn_g8_bench PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  basalt_gpu_test(NAME qsa_prompt_attn_g8_bench COMMAND qsa_prompt_attn_g8_bench --parity)
+  set_tests_properties(qsa_prompt_attn_g8_bench PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # the top-k's active-block bound against
 # the capacity rule, selected ids bitwise

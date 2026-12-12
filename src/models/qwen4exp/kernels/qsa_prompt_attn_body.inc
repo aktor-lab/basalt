@@ -928,10 +928,15 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 }
 
 
+#if defined(Q4_ENABLE_G8) && Q4_ENABLE_G8
+#include "qsa_prompt_attn_g8.cuh"
+#endif
+
 }  // namespace
 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                           int64_t dense_n_q) {
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
@@ -951,10 +956,37 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+#if defined(Q4_ENABLE_G8) && Q4_ENABLE_G8
+        // Default-on G<=8 fast path (bitwise-identical to legacy; --exp qsa_prompt_attn_g8=0 selects legacy).
+        const int g8_mode = (int) basalt::core::exp_flag("qsa_prompt_attn_g8", 1.0);
+        if (g8_mode > 0) {
+            return launch_g8_dispatch(g8_mode, q, pools, ids, steps, cap, s, attn, n_q, dense_n_q, G, st);
+        }
+#else
+        (void) dense_n_q;
+#endif
         return launch_warp<false>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
     return launch_warp<true>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
+
+#if defined(Q4_ENABLE_G8) && Q4_ENABLE_G8
+bool qsa_prompt_attn_g8_screen(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, int64_t dense_n_q,
+                               int mode, void* stream) {
+    if (n_q <= 0) return true;
+    if (s.head_dim != HD || s.n_head_kv <= 0 || s.n_head <= 0 || (s.n_head % s.n_head_kv) != 0) return false;
+    const int g_heads = (int) (s.n_head / s.n_head_kv);
+    if (g_heads < 1 || g_heads > 8 || cap <= 0 || !ids || !steps || !pools.page_table) return false;
+    if (!pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (mode == 0) {
+        if (g_heads != G) return false;   // caller handles G < 8 zero-pad wrapper against legacy G=8 kernel
+        return launch_warp<false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
+    return launch_g8_dispatch(mode, q, pools, ids, steps, cap, s, attn, n_q, dense_n_q, g_heads, st);
+}
+#endif
 
 }  // namespace Q4_NS

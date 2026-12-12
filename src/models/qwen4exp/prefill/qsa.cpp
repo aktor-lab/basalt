@@ -179,8 +179,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather)
+    // Leading queries whose selection is dense causal (width == n_kv, i.e. ids[c] == c):
+    // ignored on the default legacy path (--exp qsa_prompt_attn_g8=0), used by opt-in G<=8 rows2.
+    int64_t n_dense = 0;
+    while (n_dense < T &&
+           m.steps_host[(size_t) (n_dense * basalt::kernels::kStepCount + basalt::kernels::kStepWidth)] ==
+               m.steps_host[(size_t) (n_dense * basalt::kernels::kStepCount + basalt::kernels::kStepNKv)]) {
+        ++n_dense;
+    }
     if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                            m.attn, T, m.cs))
+                                                            m.attn, T, m.cs, n_dense))
         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
             const int64_t nb = std::min(m.attn_batch, T - t0);
             basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,

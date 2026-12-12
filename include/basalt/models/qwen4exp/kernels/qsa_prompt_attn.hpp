@@ -28,8 +28,20 @@
 namespace basalt::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
-/// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// geometry is not 24 heads / 2 KV heads / 256 (or 16 heads for Qwen4-MoE/A3B): the caller then uses the old kernel.
+/// `dense_n_q`: optional count of leading queries in `[0, n_q)` guaranteed to be dense causal (`ids[c] == c` for
+/// `0 <= c < width`, i.e. `kStepWidth == kStepNKv`); ignored on the default legacy path (`--exp qsa_prompt_attn_g8=0`).
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                           int64_t dense_n_q = 0);
+
+/// Explicit variant dispatch for `G <= 8` int8-KV kernel screening & bitwise parity tests (`g_heads` in `1..8`):
+///   mode 0 = legacy `prompt_attn_warp_kernel<false>` (exact G=8 reference; zero-pads rows `g_heads..7` if `g_heads<8`)
+///   mode 1 = auto (SM-count parameterized `g8_rows2` on dense prefix + `g8_pipe` on sparse/tail)
+///   mode 2 = `g8_pipe`  (single-query G<=8: S.q[8] ldsm_x2, mma16816_g8, hoisted V-scale loads, shift==0 fast path)
+///   mode 5 = `g8_rows2` (force 2-query packed dense kernel on `[0, dense_n_q)` + `g8_pipe` on `[dense_n_q, n_q)`)
+bool qsa_prompt_attn_g8_screen(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, int64_t dense_n_q,
+                               int mode, void* stream);
 
 }  // namespace basalt::kernels
