@@ -1,5 +1,5 @@
 // src/models/nemochonk/model.cpp - NemoChonk model plan/attach: LoadPlan GPU weight placement,
-// 4-tier ExpertTier (VRAM LRU + pinned RAM + CPU MXFP4 pool), draft Q8_0 screen head, and separable vision.
+// 4-tier ExpertTier (VRAM LRU + pinned RAM + CPU MXFP4 pool), draft Q8_0 screen head, and dynamic Pixtral vision.
 #include "models/nemochonk/model.hpp"
 
 #include "basalt/core/expert_tier.hpp"
@@ -248,10 +248,13 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     } else if (req.spec > 1) {
         cfg_.mtp_depth = std::min(3, req.spec - 1);
     }
-    if (req.vision || cfg_.vision_mode != VisionMode::Off) {
-        return {model::Status::NotImplemented,
-                "nemochonk: Pixtral vision runtime is not yet implemented "
-                "(the 3.34 GB vision/pixtral weights are already bundled in the .basalt pack; drop --vision)"};
+    if (req.vision || cfg_.vision_mode == VisionMode::Dynamic) {
+        if (pack_.vision_range.empty() || pack_.vision_range.bytes == 0 || pack_.vision_tensors.empty()) {
+            return {model::Status::Error, "nemochonk: --vision requested but pack has no vision/pixtral section"};
+        }
+        cfg_.vision_mode = VisionMode::Dynamic;
+    } else {
+        cfg_.vision_mode = VisionMode::Off;
     }
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
 
@@ -384,9 +387,7 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         }
     }
 
-    const char* vis_label = cfg_.vision_mode == VisionMode::Resident ? "resident"
-                          : cfg_.vision_mode == VisionMode::CpuStage ? "cpu-stage"
-                                                                     : "off";
+    const char* vis_label = cfg_.vision_mode == VisionMode::Dynamic ? "dynamic" : "off";
     const char* head_label = cfg_.draft_lm_head == DraftLmHeadMode::Q80Screen ? "q80-screen" : "bf16";
     basalt::log::info("nemochonk",
                       "planned %d blocks (%s), %zu non-routed tensors (%.2f GiB), mtp_depth=%d adaptive=%d draft_head=%s "

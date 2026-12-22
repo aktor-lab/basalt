@@ -1,10 +1,16 @@
 // src/models/nemochonk/session.cpp - NemoChonk session runtime: trunk forward, 4-slot GDP rollback, MTP drafting, checkpoints.
 #include "models/nemochonk/session.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/meta.hpp"
+#include "models/nemochonk/vision/encoder.hpp"
+#include "models/nemochonk/vision/plan.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -29,7 +35,7 @@ NemoChonkSession::NemoChonkSession(const NemoChonkModel& model) : model_(model) 
     gdp_state_bytes_ = static_cast<size_t>(n_gdp) * (ssm_per_layer + conv_per_layer);
 }
 
-NemoChonkSession::~NemoChonkSession() = default;
+NemoChonkSession::~NemoChonkSession() { images_done(); }
 
 model::Result NemoChonkSession::init_device(int64_t max_context) {
     fwd_ = std::make_unique<NemoChonkForward>(model_);
@@ -158,6 +164,134 @@ model::Result NemoChonkSession::prefill_chunk(const model::PrefillRequest& r) {
         current_pos_ = r.pos + done;
         if (r.progress) r.progress(done);
     }
+    return {};
+}
+
+model::Result NemoChonkSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                             model::ImageGrid& grid) {
+    if (model_.config().vision_mode == VisionMode::Off) {
+        return {model::Status::NotImplemented, "nemochonk: started without --vision"};
+    }
+    if (!fwd_) {
+        return {model::Status::Error, "nemochonk: session device state not initialized"};
+    }
+    if (!data || bytes == 0) {
+        return {model::Status::Error, "nemochonk: empty image data"};
+    }
+
+    const core::OnDevice on(model_.device());
+    std::string err;
+    basalt::vision::Image img;
+    if (!basalt::vision::decode_image(data, bytes, img, err)) {
+        return {model::Status::Error, "nemochonk: " + err};
+    }
+    VisionPlan plan;
+    if (!plan_image(img.w, img.h, plan, err)) {
+        return {model::Status::Error, "nemochonk: " + err};
+    }
+
+    core::ExpertTier* tier = model_.tier();
+    const auto above_floor = [&] {
+        if (!tier) return true;
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
+        return free_b >= tier->free_floor();
+    };
+    const auto make_room = [&](int step, size_t need_bytes) -> bool {
+        if (!tier) return false;
+        cudaStreamSynchronize(fwd_->stream());
+        if (step == 0) {
+            tier->shrink();
+            vis_shrunk_ = true;
+            return true;
+        }
+        if (step == 1) {
+            if (!tier->partial_lend() || !tier->lend(need_bytes)) tier->lend_all();
+            vis_shrunk_ = true;
+            vis_lent_ = true;
+            return true;
+        }
+        return false;
+    };
+
+    if (!vis_) {
+        auto enc = std::make_unique<PixtralEncoder>();
+        bool loaded = enc->init(model_.pack(), model_.read_fd(), fwd_->cublas(), err) && above_floor();
+        for (int step = 0; !loaded && step < 2; ++step) {
+            enc->release();
+            if (!make_room(step, static_cast<size_t>(model_.pack().vision_range.bytes) + (512ull << 20))) break;
+            err.clear();
+            loaded = enc->init(model_.pack(), model_.read_fd(), fwd_->cublas(), err) && above_floor();
+        }
+        if (!loaded) {
+            if (err.empty()) err = "not enough free device memory for Pixtral vision weights above VRAM reserve";
+            enc->release();
+            images_done();
+            return {model::Status::Error, "nemochonk: " + err};
+        }
+        vis_ = std::move(enc);
+    }
+
+    bool reserved = vis_->reserve(plan, err) && above_floor();
+    for (int step = vis_shrunk_ ? 1 : 0; !reserved && step < 2; ++step) {
+        if (!make_room(step, vis_->work_bytes(plan))) break;
+        err.clear();
+        reserved = vis_->reserve(plan, err) && above_floor();
+    }
+    if (!reserved) {
+        if (err.empty()) err = "not enough free device memory for Pixtral vision work buffers above VRAM reserve";
+        images_done();
+        return {model::Status::Error, "nemochonk: " + err};
+    }
+
+    std::vector<float> patches;
+    image_patches(img, plan, patches);
+    const DevTensor* emb = model_.tensor("token_embd.weight");
+    if (!emb || !emb->ptr) {
+        images_done();
+        return {model::Status::Error, "nemochonk: missing token_embd.weight"};
+    }
+    if (!vis_->encode(patches, plan, static_cast<const __nv_bfloat16*>(emb->ptr), rows, err)) {
+        images_done();
+        return {model::Status::Error, "nemochonk: " + err};
+    }
+    n_rows = plan.n_tokens();
+    grid = {plan.mw + 1, plan.mh};
+    if (n_rows <= 0 || rows.size() != static_cast<size_t>(n_rows) * static_cast<size_t>(model_.geo().n_embd)) {
+        images_done();
+        return {model::Status::Error, "nemochonk: Pixtral encoder returned unexpected embedding shape"};
+    }
+    return {};
+}
+
+void NemoChonkSession::images_done() {
+    if (!vis_ && !vis_shrunk_) return;
+    const core::OnDevice on(model_.device());
+    if (fwd_) cudaStreamSynchronize(fwd_->stream());
+    vis_.reset();
+    if (vis_shrunk_) {
+        std::string e;
+        if (core::ExpertTier* tier = model_.tier()) {
+            if (vis_lent_ && !tier->reclaim(e)) {
+                basalt::log::warn("basalt nemochonk", "VRAM expert tier stays closed after images: %s", e.c_str());
+            }
+            tier->grow();
+        }
+        vis_shrunk_ = false;
+        vis_lent_ = false;
+    }
+}
+
+model::Result NemoChonkSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    if (n_rows <= 0) return {};
+    if (!fwd_) {
+        return {model::Status::Error, "nemochonk: session device state not initialized"};
+    }
+    if (pos == 0) current_pos_ = 0;
+    if (model::Result res = fwd_->run_trunk_embeddings(rows, n_rows, pos); !res.ok()) {
+        return res;
+    }
+    current_pos_ = pos + n_rows;
     return {};
 }
 
@@ -321,9 +455,7 @@ int64_t NemoChonkSession::kv_bytes() const {
 }
 
 std::string NemoChonkSession::info_words() const {
-    const char* vis = model_.config().vision_mode == VisionMode::Resident ? "resident"
-                    : model_.config().vision_mode == VisionMode::CpuStage ? "cpu-stage"
-                                                                          : "off";
+    const char* vis = model_.config().vision_mode == VisionMode::Dynamic ? "dynamic" : "off";
     const char* head = model_.config().draft_lm_head == DraftLmHeadMode::Q80Screen ? "q80-screen" : "bf16";
     std::ostringstream os;
     os << "arch=nemochonk"

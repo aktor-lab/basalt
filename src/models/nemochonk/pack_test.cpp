@@ -85,7 +85,6 @@ static void test_adapter_flags() {
         "--suffix-draft", "3",
         "--mtp-adaptive",
         "--pack-mxfp8-on-load",
-        "--vision", "off",
         "--prefix-cache",
         "--trunk-overlay", "/tmp/test_overlay.ncto",
     };
@@ -112,19 +111,26 @@ static void test_adapter_flags() {
     CHECK(opts->trunk_overlay == "/tmp/test_overlay.ncto");
     CHECK(opts->spec == 4);
 
-    // Enabled --vision modes fail fast until Pixtral vision execution is wired.
-    for (const char* mode : {"resident", "cpu-stage", "dynamic", static_cast<const char*>(nullptr)}) {
+    // Shared CLI `--vision` sets o.vision=true, o.vision_in_engine=true -> VisionMode::Dynamic.
+    {
         auto vopts = ad->make_options();
-        std::vector<std::string> vargs = {"basalt", "--vision"};
-        if (mode) vargs.emplace_back(mode);
-        std::vector<char*> vargv;
-        for (std::string& s : vargs) vargv.push_back(s.data());
-        int idx = 1;
-        int code = 0;
-        basalt::model::FlagArgs fa(static_cast<int>(vargv.size()), vargv.data(), idx);
-        CHECK(ad->parse_flag(vargv[1], fa, *vopts, code));
-        CHECK(code == 2);
+        auto* vo = dynamic_cast<NemoChonkOptions*>(vopts.get());
+        CHECK(vo != nullptr);
+        vo->vision = true;
+        vo->vision_in_engine = true;
+        CHECK(!ad->finish_flags(*vopts).has_value());
+        CHECK(vo->vision_mode == VisionMode::Dynamic);
     }
+    // Shared CLI `--vision-external` sets o.vision=true, o.vision_in_engine=false -> refused (exit code 2).
+    {
+        auto vopts = ad->make_options();
+        vopts->vision = true;
+        vopts->vision_in_engine = false;
+        const auto rc = ad->finish_flags(*vopts);
+        CHECK(rc.has_value() && *rc == 2);
+    }
+    // Restore resolved_cfg_ to VisionMode::Off for make_model() check below.
+    CHECK(!ad->finish_flags(*opts_base).has_value());
 
     // Adaptive MTP hit-rate gate invariants (never slower than plain on low hit rates)
     CHECK(adaptive_mtp_depth(3, 0.95, true) == 3);
@@ -171,7 +177,14 @@ static void test_real_pack_cpu() {
     CHECK(pack.tensors.count("mtp.linear.weight") == 1);
     CHECK(pack.tensors.count("mtp.0.ffn_routed_down.weight") == 1);
     CHECK(pack.mtp_experts.blob_bytes == 3342336ull);
-    CHECK(pack.vision_range.bytes > 3000000000ull);
+    CHECK(pack.vision_range.bytes == 3339231232ull);
+    CHECK(pack.vision_tensors.size() == 276);
+    bool has_w_in = false, has_w_out = false;
+    for (const VisionTensorRef& vr : pack.vision_tensors) {
+        if (vr.name == "vision_language_adapter.w_in.weight") has_w_in = true;
+        if (vr.name == "vision_language_adapter.w_out.weight") has_w_out = true;
+    }
+    CHECK(has_w_in && has_w_out);
 
     int moe_blocks = 0;
     for (int b = 0; b < pack.geo.n_blocks; ++b) {

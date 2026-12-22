@@ -60,6 +60,9 @@ public:
                             bool compute_logits, bool save_gdp_snapshots,
                             bool screen_greedy = false);
 
+    /// Prefill [n_rows, n_embd] FP32 image embeddings directly into wide_streams_ and advance MTP KV.
+    model::Result run_trunk_embeddings(const float* rows, int n_rows, int64_t pos);
+
     /// Commit `kept` rows (`1..last_window_n_`) of `target`'s last decode window on `this->stream_`:
     /// rolls back all 32 GDP states to slot `kept-1`, updates MTP DSA KV cache in one merged call,
     /// and latches `target->last_trunk_h_` for `draft_begin`/`draft_batch`.
@@ -111,6 +114,7 @@ public:
     void set_activation_tap(const ActivationTap* tap) { activation_tap_ = tap; }
     const __nv_bfloat16* final_hidden() const { return h_final_; }
     cudaStream_t stream() const { return stream_; }
+    cublasHandle_t cublas() const { return cublas_; }
     /// Teacher-forced chunked MTP pass over prefilled (next_tokens, h_prev) for calibration/verification.
     model::Result run_mtp_teacher_forced(const int32_t* next_tokens, const __nv_bfloat16* h_prev,
                                          int count, int64_t start_mtp_pos);
@@ -151,7 +155,8 @@ private:
                                       const int32_t* dev_slots = nullptr, const int32_t* dev_lens = nullptr,
                                       bool prequant_h_in = false);
     model::Result emit_trunk_kernels(const std::vector<BatchSlice>& slices, int n_tokens,
-                                     bool compute_logits, bool screen_greedy, int seq_bucket);
+                                     bool compute_logits, bool screen_greedy, int seq_bucket,
+                                     const float* d_embed_rows = nullptr);
     model::Result emit_draft_batch_step(const std::vector<BatchSlice>& bs, int B, int step, int seq_bucket);
     model::Result emit_draft_batch_kernels(NemoChonkForward* const* peers, int B, int max_d, int seq_bucket);
     bool capture_cond_draft_graph(NemoChonkForward* const* peers, int B, int max_d, int seq_bucket, cudaGraphExec_t& out_exec);
@@ -192,6 +197,8 @@ private:
                                  int count, int64_t start_mtp_pos) {
         return advance_mtp_kv_target(this, next_tokens, h_prev, count, start_mtp_pos);
     }
+    model::Result advance_mtp_kv_embeddings(const float* d_emb_rows, const __nv_bfloat16* h_prev,
+                                            int count, int64_t start_mtp_pos);
 
     const NemoChonkModel& model_;
     core::TpComm* tp_ = nullptr;

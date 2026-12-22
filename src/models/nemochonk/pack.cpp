@@ -167,16 +167,64 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         p.mtp_experts = mtp_vec[0];
     }
 
-    // Optional separable Pixtral vision section
+    // Optional separable Pixtral vision section.
+    // core::parse_json caps arrays at Json::kJsonArrayKeep (64), while vision/pixtral.index holds 276 objects,
+    // so scan top-level `{...}` elements in the JSON array and parse each object with core::parse_json.
     p.vision_range = p.file.range("vision/pixtral");
+    p.vision_tensors.clear();
     if (p.file.find("vision/pixtral.index") != nullptr) {
         std::vector<uint8_t> raw;
         if (!p.file.read("vision/pixtral.index", raw, err)) return false;
-        Json vidx;
-        if (!core::parse_json(reinterpret_cast<const char*>(raw.data()), raw.size(), vidx, err)) return false;
-        if (vidx.is_array()) {
-            for (const Json& item : vidx.items) {
-                if (!item.is_object()) continue;
+        const char* cur = reinterpret_cast<const char*>(raw.data());
+        const char* end = cur + raw.size();
+        auto skip_ws = [&] {
+            while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r')) ++cur;
+        };
+        skip_ws();
+        if (cur >= end || *cur != '[') {
+            err = "vision/pixtral.index: expected JSON array";
+            return false;
+        }
+        ++cur;
+        for (;;) {
+            skip_ws();
+            if (cur >= end) {
+                err = "vision/pixtral.index: unterminated JSON array";
+                return false;
+            }
+            if (*cur == ']') {
+                ++cur;
+                break;
+            }
+            if (*cur != '{') {
+                err = "vision/pixtral.index: expected tensor object";
+                return false;
+            }
+            const char* obj_start = cur;
+            int depth = 0;
+            bool in_str = false;
+            bool esc = false;
+            while (cur < end) {
+                const char c = *cur++;
+                if (in_str) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') in_str = false;
+                } else {
+                    if (c == '"') in_str = true;
+                    else if (c == '{') ++depth;
+                    else if (c == '}') {
+                        if (--depth == 0) break;
+                    }
+                }
+            }
+            if (depth != 0) {
+                err = "vision/pixtral.index: unterminated tensor object";
+                return false;
+            }
+            Json item;
+            if (!core::parse_json(obj_start, static_cast<size_t>(cur - obj_start), item, err)) return false;
+            if (item.is_object()) {
                 VisionTensorRef vr;
                 vr.name = str_or(item.get("name"), "");
                 vr.dtype = str_or(item.get("dtype"), "");
@@ -187,6 +235,17 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 }
                 p.vision_tensors.push_back(std::move(vr));
             }
+            skip_ws();
+            if (cur < end && *cur == ',') {
+                ++cur;
+                continue;
+            }
+            if (cur < end && *cur == ']') {
+                ++cur;
+                break;
+            }
+            err = "vision/pixtral.index: expected ',' or ']'";
+            return false;
         }
     }
 

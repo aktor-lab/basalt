@@ -117,8 +117,10 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         if dialect.in_engine_vision:
             if vision != "dynamic":
                 raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-            if "vision/mmproj" not in mf.sections:
-                raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+            raw_section = getattr(dialect, "vision_section", "vision/mmproj")
+            section = raw_section if isinstance(raw_section, str) and raw_section else "vision/mmproj"
+            if section not in mf.sections:
+                raise ValueError(f"this model file has no vision projector ({section}); drop --vision")
             args.append("--vision")
             cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
             return cfg

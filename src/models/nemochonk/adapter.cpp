@@ -143,25 +143,6 @@ public:
             o->pack_bf16_linears_mxfp8 = false;
             return true;
         }
-        if (a == "--vision") {
-            const char* peek = args.peek();
-            if (peek && std::strcmp(peek, "off") == 0) {
-                args.take();
-                o->vision_mode = VisionMode::Off;
-                o->vision = false;
-                o->vision_in_engine = false;
-                return true;
-            }
-            if (peek && (std::strcmp(peek, "resident") == 0 || std::strcmp(peek, "cpu-stage") == 0 ||
-                         std::strcmp(peek, "dynamic") == 0 || std::strcmp(peek, "cpu") == 0)) {
-                args.take();
-            }
-            basalt::log::error("nemochonk",
-                               "Pixtral vision runtime is not yet implemented (the 3.34 GB vision/pixtral weights are "
-                               "already bundled in the .basalt pack; drop --vision or pass --vision off)");
-            code = 2;
-            return true;
-        }
         if (a == "--prefix-cache") {
             o->prefix_cache = true;
             return true;
@@ -180,6 +161,12 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& base) const override {
         auto* o = dynamic_cast<NemoChonkOptions*>(&base);
         if (!o) return std::nullopt;
+        if (o->vision && !o->vision_in_engine) {
+            basalt::log::error("nemochonk",
+                               "images are encoded in the engine; use --vision instead of --vision-external");
+            return 2;
+        }
+        o->vision_mode = (o->vision && o->vision_in_engine) ? VisionMode::Dynamic : VisionMode::Off;
         if (o->mtp_depth > 0 && !o->spec_given) {
             o->spec = 1 + o->mtp_depth;
         }

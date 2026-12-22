@@ -7,6 +7,7 @@ Recommended default sampling: temperature=1.0, top_p=1.0, min_p=0.005.
 from __future__ import annotations
 
 import json
+import math
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -22,11 +23,55 @@ CALL, ARGS, CALL_ID = "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"
 THINK, THINK_END = "[THINK]", "[/THINK]"
 SETTINGS, SETTINGS_END = "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
 IMG, IMG_BREAK, IMG_END = "[IMG]", "[IMG_BREAK]", "[IMG_END]"
+IMG_TOKEN_ID, IMG_BREAK_TOKEN_ID, IMG_END_TOKEN_ID = 10, 12, 13
+VISION_PATCH_SIZE = 14
+VISION_SPATIAL_MERGE = 2
+VISION_CELL_SIZE = VISION_PATCH_SIZE * VISION_SPATIAL_MERGE
+VISION_MAX_IMAGE_SIZE = 1540
 
 DEFAULT_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
 VALID_EFFORTS = ("low", "high", "max")
 
 HOLD = (CALL, ARGS, CALL_ID, THINK, THINK_END, EOS, INST, INST_END)
+
+
+def plan_image_grid(width: int, height: int, max_image_size: int = VISION_MAX_IMAGE_SIZE) -> tuple[int, int]:
+    """Pixtral merged token grid (mw, mh) matching src/models/nemochonk/vision/plan.cpp."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"image dimensions must be positive, got {width}x{height}")
+    if max_image_size < VISION_CELL_SIZE:
+        raise ValueError(f"max_image_size must be at least {VISION_CELL_SIZE}, got {max_image_size}")
+    max_edge = (max_image_size // VISION_CELL_SIZE) * VISION_CELL_SIZE
+    ratio = max(width / max_edge, height / max_edge)
+    rw, rh = width, height
+    if ratio > 1.0:
+        rw = max(1, math.floor(width / ratio))
+        rh = max(1, math.floor(height / ratio))
+    mw = (rw - 1) // VISION_CELL_SIZE + 1
+    mh = (rh - 1) // VISION_CELL_SIZE + 1
+    return mw, mh
+
+
+def tekken_image_tokens(mw: int, mh: int) -> list[int]:
+    """Tekken v15 placeholder token IDs for a (mw, mh) merged grid:
+    ([IMG] * mw, [IMG_BREAK]) * (mh - 1) + ([IMG] * mw, [IMG_END])."""
+    if mw <= 0 or mh <= 0:
+        return []
+    out: list[int] = []
+    for r in range(mh):
+        out.extend([IMG_TOKEN_ID] * mw)
+        out.append(IMG_BREAK_TOKEN_ID if r + 1 < mh else IMG_END_TOKEN_ID)
+    return out
+
+
+def tekken_image_text(mw: int, mh: int) -> str:
+    """Tekken v15 placeholder token string for a (mw, mh) merged grid."""
+    if mw <= 0 or mh <= 0:
+        return ""
+    rows = []
+    for r in range(mh):
+        rows.append(IMG * mw + (IMG_BREAK if r + 1 < mh else IMG_END))
+    return "".join(rows)
 
 
 class NemoChonkTemplate:
@@ -47,6 +92,22 @@ class NemoChonkTemplate:
                 formatted.append({"type": "function", "function": t})
         return f"{AVAIL_TOOLS}{json.dumps(formatted, ensure_ascii=False)}{AVAIL_TOOLS_END}"
 
+    @staticmethod
+    def _render_content(content) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            chunks: list[str] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "image":
+                    chunks.append(IMG)
+                elif item.get("type") == "text":
+                    chunks.append(item.get("text") or "")
+            return "".join(chunks)
+        return "" if content is None else str(content)
+
     def render(
         self,
         messages: list[dict],
@@ -65,7 +126,7 @@ class NemoChonkTemplate:
         # Extract optional leading system message
         idx = 0
         if messages and messages[0].get("role") == "system":
-            sys_text = messages[0].get("content") or ""
+            sys_text = self._render_content(messages[0].get("content"))
             parts.append(f"{SYS}{sys_text}{SYS_END}")
             idx = 1
 
@@ -85,7 +146,7 @@ class NemoChonkTemplate:
         while idx < len(messages):
             m = messages[idx]
             role = m.get("role", "")
-            content = m.get("content") or ""
+            content = self._render_content(m.get("content"))
             if role == "user":
                 parts.append(f"{INST}{content}{INST_END}")
             elif role == "assistant":
@@ -290,12 +351,10 @@ class NemoChonk(Dialect):
     stop_texts = (EOS,)
     reasoning_close = THINK_END
     call_newlines = 0
+    in_engine_vision = True
+    vision_section = "vision/pixtral"
     image_pad = IMG
     image_start = ""
-    vision_unsupported = (
-        "NemoChonk Pixtral vision runtime is not yet implemented in Basalt "
-        "(the 3.34 GB vision/pixtral weights are already bundled in the .basalt pack; drop --vision for text serving)"
-    )
     default_sampling = dict(DEFAULT_SAMPLING)
     caps = {
         "supports_tool_calls": True,

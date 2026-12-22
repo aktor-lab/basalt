@@ -12,6 +12,7 @@
 namespace basalt::models::nemochonk {
 
 class NemoChonkForward;
+class PixtralEncoder;
 
 class NemoChonkSession final : public model::ModelSession {
 public:
@@ -22,6 +23,10 @@ public:
 
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override;
+    void images_done() override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
     int batch_rows() const override { return kMaxWindowTokens; }
     model::Result decode_batch(ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) override;
     model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
@@ -60,6 +65,9 @@ public:
 private:
     const NemoChonkModel& model_;
     std::unique_ptr<NemoChonkForward> fwd_;
+    std::unique_ptr<PixtralEncoder> vis_;
+    bool vis_shrunk_ = false;
+    bool vis_lent_ = false;
     int64_t current_pos_ = 0;
     size_t gdp_state_bytes_ = 0;
     std::vector<int32_t> pending_draft_ids_;

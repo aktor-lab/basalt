@@ -243,7 +243,7 @@ def tokenizer_of(files: dict):
     tokens = [None] * len(vocab)
     for t, i in vocab.items():
         tokens[i] = t
-    merges = files["merges.txt"].decode("utf-8").split("\n")
+    merges = [m for m in files["merges.txt"].decode("utf-8").splitlines() if m]
     types = json.loads(files["token_type.json"])
     pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
     return ST.Tokenizer(tokens, merges, types, pre=pre)

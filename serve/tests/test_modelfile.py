@@ -34,15 +34,18 @@ class Tmp(unittest.TestCase):
         self.engine_bin.parent.mkdir()
         self.engine_bin.write_text("")
 
-    def build(self, vision=False, meta=META):
+    def build(self, vision=False, meta=META, vision_section="vision/mmproj"):
         path = self.dir / "tiny.basalt"
         w = ModelWriter(str(path))
         w.add_bytes("meta", json.dumps(meta).encode())
         for n, b in TOKENIZER.items():
             w.add_bytes("tokenizer/" + n, b)
         if vision:
-            w.add_bytes("vision/mmproj", b"MMPROJ" * 100)
-            w.add_bytes("vision/text_vocab", b"VOCAB")
+            w.add_bytes(vision_section, b"MMPROJ" * 100)
+            if vision_section == "vision/mmproj":
+                w.add_bytes("vision/text_vocab", b"VOCAB")
+            else:
+                w.add_bytes(vision_section + ".index", b"[]")
         w.close()
         return str(path)
 
@@ -202,13 +205,30 @@ class Vision(Tmp):
             modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
 
     def test_error_when_arch_vision_runtime_is_not_implemented(self):
+        path = self.build(vision=False)
+        with mock.patch("serve.engine.modelfile.dialect_for",
+                        return_value=mock.Mock(vision_unsupported="vision runtime not yet implemented")):
+            with self.assertRaisesRegex(ValueError, "vision runtime not yet implemented"):
+                modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+
+    def test_nemochonk_pixtral_vision_section_and_modes(self):
         meta = {"name": "nemochonk-mini", "gguf_kv": {"general.architecture": "nemochonk"}}
-        path = self.build(vision=False, meta=meta)
-        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision=False), str(self.engine_bin))
-        self.assertNotIn("vision", cfg)
-        for mode in ("dynamic", "cpu", "0"):
-            with self.assertRaisesRegex(ValueError, "Pixtral vision runtime is not yet implemented"):
+        # Pack with vision/pixtral (no vision/mmproj) accepts --vision dynamic and omits --vision when off.
+        path = self.build(vision=True, meta=meta, vision_section="vision/pixtral")
+        cfg_off = modelfile.model_config(modelfile.ModelSpec(path, vision=False), str(self.engine_bin))
+        self.assertNotIn("vision", cfg_off)
+        self.assertNotIn("--vision", cfg_off["args"])
+        cfg_dyn = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg_dyn["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg_dyn["vision"]["engine_bin"], cfg_dyn["engine_bin"])
+        self.assertIn("--vision", cfg_dyn["args"])
+        for mode in ("cpu", "0"):
+            with self.assertRaisesRegex(ValueError, "--vision dynamic"):
                 modelfile.model_config(modelfile.ModelSpec(path, vision=mode), str(self.engine_bin))
+        # Pack without vision/pixtral fails with an honest vision/pixtral message.
+        path_no_vis = self.build(vision=False, meta=meta)
+        with self.assertRaisesRegex(ValueError, "vision/pixtral"):
+            modelfile.model_config(modelfile.ModelSpec(path_no_vis, vision="dynamic"), str(self.engine_bin))
 
 
 class Cli(Tmp):

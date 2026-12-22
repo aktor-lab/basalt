@@ -16,6 +16,7 @@
 #include "models/nemochonk/kernels/nemochonk_ops.hpp"
 #include "models/nemochonk/kernels/wide_residual.hpp"
 #include "models/nemochonk/meta.hpp"
+#include "models/nemochonk/vision/encoder.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1786,6 +1787,35 @@ model::Result NemoChonkForward::advance_mtp_kv_target(NemoChonkForward* target,
     return {};
 }
 
+model::Result NemoChonkForward::advance_mtp_kv_embeddings(const float* d_emb_rows, const __nv_bfloat16* h_prev,
+                                                          int count, int64_t start_mtp_pos) {
+    if (count <= 0 || !model_.geo().has_mtp || model_.config().mtp_depth <= 0) return {};
+    const Geometry& g = model_.geo();
+    const int D = g.n_embd;
+    const DevTensor* ne = model_.tensor("mtp.norm_e.weight");
+    const DevTensor* nh = model_.tensor("mtp.norm_h.weight");
+    const DevTensor* lin = model_.tensor("mtp.linear.weight");
+    const DevTensor* an = model_.tensor("mtp.0.attn_norm.weight");
+    if (!ne || !nh || !lin || !an) return {};
+
+    for (int off = 0; off < count; off += kDsaPrefillSubChunk) {
+        const int cur = std::min(kDsaPrefillSubChunk, count - off);
+        launch_mtp_megatron_concat_norm_rows_f32(
+            d_emb_rows + static_cast<size_t>(off) * D,
+            h_prev + static_cast<size_t>(off) * D,
+            static_cast<const float*>(ne->ptr), static_cast<const float*>(nh->ptr),
+            mtp_eh_, cur, D, g.norm_eps, stream_);
+        if (auto r = linear_bf16_or_mxfp8(lin, mtp_eh_, mtp_x0_, cur, D, 2 * D); !r.ok()) return r;
+        launch_rmsnorm_bf16(mtp_x0_, static_cast<const float*>(an->ptr), h_mixer_, cur, D, g.norm_eps, stream_);
+        std::vector<BatchSlice> single = {{this, nullptr, cur, start_mtp_pos + off, false}};
+        if (auto r = run_dsa_layer_batch("mtp.0.", 0, /*is_mtp=*/true, single, h_mixer_, nullptr, cur); !r.ok()) {
+            return r;
+        }
+    }
+    mtp_kv_pos_ = start_mtp_pos + count;
+    return {};
+}
+
 model::Result NemoChonkForward::run_mtp_teacher_forced(const int32_t* next_tokens, const __nv_bfloat16* h_prev,
                                                        int count, int64_t start_mtp_pos) {
     if (count <= 0 || !model_.geo().has_mtp || model_.config().mtp_depth <= 0) return {};
@@ -1834,8 +1864,90 @@ model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, i
     return run_trunk_batch(single, compute_logits, screen_greedy);
 }
 
+model::Result NemoChonkForward::run_trunk_embeddings(const float* rows, int n_rows, int64_t pos) {
+    if (!initialized_) return {model::Status::Error, "nemochonk: forward not initialized"};
+    if (n_rows <= 0) return {};
+    if (!rows || pos < 0) return {model::Status::Error, "nemochonk: invalid image embedding prefill request"};
+    if (pos + n_rows > max_context_) return {model::Status::Refused, "nemochonk: context limit exceeded"};
+
+    if (pos == 0) {
+        reset_on(this);
+    } else if (last_window_n_ > 0) {
+        const int auto_kept = static_cast<int>(pos - last_window_pos_);
+        if (auto_kept >= 1 && auto_kept <= last_window_n_) {
+            if (auto r = commit_window_on(this, auto_kept); !r.ok()) return r;
+        }
+    }
+
+    const Geometry& g = model_.geo();
+    const int D = g.n_embd;
+    const int chunk_cap = std::min(prefill_cap_, n_rows);
+    float* d_emb_rows = nullptr;
+    if (cudaMalloc(&d_emb_rows, static_cast<size_t>(chunk_cap) * static_cast<size_t>(D) * sizeof(float)) !=
+        cudaSuccess) {
+        cudaGetLastError();
+        return {model::Status::Error, "nemochonk: out of VRAM staging image embedding rows"};
+    }
+    struct DevGuard {
+        float* ptr;
+        ~DevGuard() {
+            if (ptr) cudaFree(ptr);
+        }
+    } emb_guard{d_emb_rows};
+
+    for (int done = 0; done < n_rows; done += chunk_cap) {
+        const int cur = std::min(chunk_cap, n_rows - done);
+        const int64_t chunk_pos = pos + done;
+        last_window_logit_off_ = 0;
+        last_batch_total_rows_ = cur;
+        for (int t = 0; t < cur; ++t) {
+            h_slots_[t] = static_cast<int32_t>(chunk_pos + t);
+            h_lens_[t] = static_cast<int32_t>(chunk_pos + t + 1);
+        }
+        if (model_.tier() && !all_trunk_vram_resident_) model_.tier()->begin_token(cur);
+
+        cudaMemcpyAsync(d_emb_rows, rows + static_cast<size_t>(done) * D,
+                        static_cast<size_t>(cur) * static_cast<size_t>(D) * sizeof(float),
+                        cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_slots_, h_slots_, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice,
+                        stream_);
+        cudaMemcpyAsync(d_seq_lens_, h_lens_, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice,
+                        stream_);
+
+        sync_gdp_slot0(this);
+
+        std::vector<BatchSlice> single = {{this, nullptr, cur, chunk_pos, false}};
+        if (auto r = emit_trunk_kernels(single, cur, /*compute_logits=*/false, /*screen_greedy=*/false,
+                                        /*seq_bucket=*/0, d_emb_rows);
+            !r.ok()) {
+            return r;
+        }
+
+        if (g.has_mtp && model_.config().mtp_depth > 0) {
+            if (has_prev_h_ && chunk_pos > 0) {
+                if (auto r = advance_mtp_kv_embeddings(d_emb_rows, last_trunk_h_, 1, chunk_pos - 1); !r.ok()) {
+                    return r;
+                }
+            }
+            if (cur > 1) {
+                if (auto r = advance_mtp_kv_embeddings(d_emb_rows + D, h_final_, cur - 1, chunk_pos); !r.ok()) {
+                    return r;
+                }
+            }
+            cudaMemcpyAsync(last_trunk_h_, h_final_ + static_cast<size_t>(cur - 1) * D,
+                            static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            has_prev_h_ = true;
+            last_draft_valid_ = false;
+        }
+        committed_pos_ = chunk_pos + cur;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("run_trunk_embeddings sync");
+    }
+    return {};
+}
+
 model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>& slices, int n_tokens,
-                                                   bool compute_logits, bool screen_greedy, int seq_bucket) {
+                                                   bool compute_logits, bool screen_greedy, int seq_bucket,
+                                                   const float* d_embed_rows) {
     const Geometry& g = model_.geo();
     const int D = g.n_embd;
     const int gdp_q_dim = gdp_heads_local_ * g.gdp_k_dim;
@@ -1850,10 +1962,15 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
     uint8_t* wr_q_fp8 = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
     uint8_t* wr_qs_swz = wr_q_fp8 + wr_off_xs;
 
-    // 1. 3-stream wide_residual tile (d_tokens_, d_slots_, d_seq_lens_ already uploaded!)
-    const DevTensor* emb = model_.tensor("token_embd.weight");
-    if (!emb || !emb->ptr) return {model::Status::Error, "nemochonk: missing token_embd.weight"};
-    launch_embed_tile_wide(d_tokens_, static_cast<const __nv_bfloat16*>(emb->ptr), wide_streams_, n_tokens, D, g.wide_streams, stream_);
+    // 1. 3-stream wide_residual tile (d_tokens_ or d_embed_rows, d_slots_, d_seq_lens_ already uploaded!)
+    if (d_embed_rows != nullptr) {
+        launch_embed_rows_f32_tile_wide(d_embed_rows, wide_streams_, n_tokens, D, g.wide_streams, stream_);
+    } else {
+        const DevTensor* emb = model_.tensor("token_embd.weight");
+        if (!emb || !emb->ptr) return {model::Status::Error, "nemochonk: missing token_embd.weight"};
+        launch_embed_tile_wide(d_tokens_, static_cast<const __nv_bfloat16*>(emb->ptr), wide_streams_, n_tokens, D,
+                               g.wide_streams, stream_);
+    }
 
     // 2. All 40 logical hybrid blocks (shared weights read ONCE; FFN write fused into next block's dual read!)
     const __nv_bfloat16* pend_u = nullptr;

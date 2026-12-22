@@ -8,7 +8,7 @@
 namespace basalt::models::nemochonk {
 
 enum class DraftLmHeadMode { Bf16, Q80Screen };
-enum class VisionMode { Off, CpuStage, Resident };
+enum class VisionMode { Off, Dynamic };
 
 struct NemoChonkOptions final : program::CommonOptions {
     DraftLmHeadMode draft_lm_head = DraftLmHeadMode::Q80Screen;

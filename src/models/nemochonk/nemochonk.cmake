@@ -26,6 +26,21 @@ target_include_directories(nemochonk_kernels
 )
 target_link_libraries(nemochonk_kernels PUBLIC nemochonk_kernels_a ${_gpu_runtime_target})
 
+add_library(nemochonk_vision STATIC
+    src/models/nemochonk/vision/plan.cpp
+    src/models/nemochonk/vision/encoder.cu
+)
+target_include_directories(nemochonk_vision
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(nemochonk_vision PUBLIC
+    vision_core
+    core
+    platform
+    ${_gpu_runtime_target}
+    CUDA::cublas
+)
+
 add_library(model_nemochonk STATIC
     src/models/nemochonk/adapter.cpp
     src/models/nemochonk/pack.cpp
@@ -43,6 +58,7 @@ target_link_libraries(model_nemochonk PUBLIC
     model
     tokenizer
     nemochonk_kernels
+    nemochonk_vision
     expert_tier
     kernels
     kernels_cpu
@@ -106,4 +122,22 @@ if(BUILD_TESTING)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
     )
     target_link_libraries(nemochonk_e2e_parity_test PRIVATE model_nemochonk model_file platform)
+
+    add_executable(nemochonk_vision_plan_test
+        src/models/nemochonk/vision/plan_test.cpp
+        src/models/nemochonk/vision/plan.cpp
+    )
+    target_include_directories(nemochonk_vision_plan_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(nemochonk_vision_plan_test PRIVATE vision_core warnings)
+    basalt_cpu_test(NAME nemochonk_vision_plan_test COMMAND nemochonk_vision_plan_test)
+
+    add_executable(nemochonk_vision_parity
+        src/models/nemochonk/vision/parity.cpp
+    )
+    target_include_directories(nemochonk_vision_parity
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
+    )
+    target_link_libraries(nemochonk_vision_parity PRIVATE nemochonk_vision model_nemochonk model_file platform vision_core)
 endif()

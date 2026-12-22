@@ -1,5 +1,5 @@
 // src/models/nemochonk/model.hpp - Loaded NemoChonk model: GPU weights, 4-tier ExpertTier (trunk + MTP),
-// draft-only Q8_0 screen lm_head, and separable Pixtral vision placement.
+// draft-only Q8_0 screen lm_head, and dynamic Pixtral vision staging.
 #pragma once
 
 #include "basalt/core/tp_comm.hpp"
@@ -53,6 +53,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const NemoChonkOptions& config() const { return cfg_; }
     int device() const { return device_; }
+    int read_fd() const { return read_fd_; }
 
     /// Tensor-Parallel geometry & communicator accessors (tp_size == 1 when single-rank).
     core::TpComm* tp() const { return tp_.get(); }
