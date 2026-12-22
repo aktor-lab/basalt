@@ -201,6 +201,15 @@ class Vision(Tmp):
         with self.assertRaisesRegex(ValueError, "projector"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
 
+    def test_error_when_arch_vision_runtime_is_not_implemented(self):
+        meta = {"name": "nemochonk-mini", "gguf_kv": {"general.architecture": "nemochonk"}}
+        path = self.build(vision=False, meta=meta)
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision=False), str(self.engine_bin))
+        self.assertNotIn("vision", cfg)
+        for mode in ("dynamic", "cpu", "0"):
+            with self.assertRaisesRegex(ValueError, "Pixtral vision runtime is not yet implemented"):
+                modelfile.model_config(modelfile.ModelSpec(path, vision=mode), str(self.engine_bin))
+
 
 class Cli(Tmp):
     def run_main(self, *argv):

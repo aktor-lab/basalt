@@ -145,27 +145,21 @@ public:
         }
         if (a == "--vision") {
             const char* peek = args.peek();
-            if (peek && (std::strcmp(peek, "resident") == 0 || std::strcmp(peek, "cpu-stage") == 0 ||
-                         std::strcmp(peek, "off") == 0)) {
+            if (peek && std::strcmp(peek, "off") == 0) {
                 args.take();
-                if (std::strcmp(peek, "resident") == 0) {
-                    o->vision_mode = VisionMode::Resident;
-                    o->vision = true;
-                    o->vision_in_engine = true;
-                } else if (std::strcmp(peek, "cpu-stage") == 0) {
-                    o->vision_mode = VisionMode::CpuStage;
-                    o->vision = true;
-                    o->vision_in_engine = true;
-                } else {
-                    o->vision_mode = VisionMode::Off;
-                    o->vision = false;
-                    o->vision_in_engine = false;
-                }
-            } else {
-                o->vision_mode = VisionMode::CpuStage;
-                o->vision = true;
-                o->vision_in_engine = true;
+                o->vision_mode = VisionMode::Off;
+                o->vision = false;
+                o->vision_in_engine = false;
+                return true;
             }
+            if (peek && (std::strcmp(peek, "resident") == 0 || std::strcmp(peek, "cpu-stage") == 0 ||
+                         std::strcmp(peek, "dynamic") == 0 || std::strcmp(peek, "cpu") == 0)) {
+                args.take();
+            }
+            basalt::log::error("nemochonk",
+                               "Pixtral vision runtime is not yet implemented (the 3.34 GB vision/pixtral weights are "
+                               "already bundled in the .basalt pack; drop --vision or pass --vision off)");
+            code = 2;
             return true;
         }
         if (a == "--prefix-cache") {

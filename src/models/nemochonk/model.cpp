@@ -55,7 +55,6 @@ NemoChonkModel::~NemoChonkModel() {
     if (draft_head_q80_) cudaFree(draft_head_q80_);
     if (draft_head_screen_) cudaFree(draft_head_screen_);
     if (target_head_screen_) cudaFree(target_head_screen_);
-    if (vision_dev_) cudaFree(vision_dev_);
     if (h_rows_) cudaFreeHost(h_rows_);
     if (h_act_) cudaFreeHost(h_act_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
@@ -249,8 +248,10 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     } else if (req.spec > 1) {
         cfg_.mtp_depth = std::min(3, req.spec - 1);
     }
-    if (!req.vision && cfg_.vision_mode == VisionMode::Resident) {
-        cfg_.vision_mode = VisionMode::Off;
+    if (req.vision || cfg_.vision_mode != VisionMode::Off) {
+        return {model::Status::NotImplemented,
+                "nemochonk: Pixtral vision runtime is not yet implemented "
+                "(the 3.34 GB vision/pixtral weights are already bundled in the .basalt pack; drop --vision)"};
     }
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
 
@@ -368,24 +369,6 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         }
         dense_bytes += dt.bytes;
         dev_.emplace(name, std::move(dt));
-    }
-
-    // Separable Pixtral vision encoder placement (`--vision resident|cpu-stage|off`)
-    if (g.has_vision && cfg_.vision_mode == VisionMode::Resident && pack_.vision_range.bytes > 0) {
-        if (cudaMalloc(&vision_dev_, pack_.vision_range.bytes) != cudaSuccess) {
-            basalt::log::warn("nemochonk", "insufficient VRAM for resident Pixtral vision (%.2f GiB); falling back to cpu-stage",
-                              static_cast<double>(pack_.vision_range.bytes) / (1024.0 * 1024.0 * 1024.0));
-            cfg_.vision_mode = VisionMode::CpuStage;
-        } else {
-            core::LoadItem vit;
-            vit.file = file_id;
-            vit.off = pack_.vision_range.offset;
-            vit.bytes = pack_.vision_range.bytes;
-            vit.dev = vision_dev_;
-            vit.device = device_;
-            vit.conv = core::Conv::Copy;
-            reads.add(vit);
-        }
     }
 
     // TP=1: open 4-tier ExpertTier unchanged; TP>1: map MoE blocks and load sharded resident MXFP4 slabs in attach().

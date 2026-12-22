@@ -19,7 +19,7 @@ struct NemoChonkOptions final : program::CommonOptions {
     bool pack_gdp_mxfp8 = true;
     bool pack_output_mxfp8 = true;
     bool pack_bf16_linears_mxfp8 = true;
-    VisionMode vision_mode = VisionMode::CpuStage;
+    VisionMode vision_mode = VisionMode::Off;
     bool prefix_cache = true;
     std::string trunk_overlay;
 };

@@ -85,7 +85,7 @@ static void test_adapter_flags() {
         "--suffix-draft", "3",
         "--mtp-adaptive",
         "--pack-mxfp8-on-load",
-        "--vision", "cpu-stage",
+        "--vision", "off",
         "--prefix-cache",
         "--trunk-overlay", "/tmp/test_overlay.ncto",
     };
@@ -106,11 +106,25 @@ static void test_adapter_flags() {
     CHECK(opts->suffix_draft == 3);
     CHECK(opts->mtp_adaptive == true);
     CHECK(opts->pack_mxfp8_on_load == true);
-    CHECK(opts->vision_mode == VisionMode::CpuStage);
-    CHECK(opts->vision == true);
+    CHECK(opts->vision_mode == VisionMode::Off);
+    CHECK(opts->vision == false);
     CHECK(opts->prefix_cache == true);
     CHECK(opts->trunk_overlay == "/tmp/test_overlay.ncto");
     CHECK(opts->spec == 4);
+
+    // Enabled --vision modes fail fast until Pixtral vision execution is wired.
+    for (const char* mode : {"resident", "cpu-stage", "dynamic", static_cast<const char*>(nullptr)}) {
+        auto vopts = ad->make_options();
+        std::vector<std::string> vargs = {"basalt", "--vision"};
+        if (mode) vargs.emplace_back(mode);
+        std::vector<char*> vargv;
+        for (std::string& s : vargs) vargv.push_back(s.data());
+        int idx = 1;
+        int code = 0;
+        basalt::model::FlagArgs fa(static_cast<int>(vargv.size()), vargv.data(), idx);
+        CHECK(ad->parse_flag(vargv[1], fa, *vopts, code));
+        CHECK(code == 2);
+    }
 
     // Adaptive MTP hit-rate gate invariants (never slower than plain on low hit rates)
     CHECK(adaptive_mtp_depth(3, 0.95, true) == 3);
@@ -127,7 +141,7 @@ static void test_adapter_flags() {
     CHECK(nm->config().draft_lm_head == DraftLmHeadMode::Q80Screen);
     CHECK(nm->config().shortcut_moe_overlap == true);
     CHECK(nm->config().mtp_depth == 3);
-    CHECK(nm->config().vision_mode == VisionMode::CpuStage);
+    CHECK(nm->config().vision_mode == VisionMode::Off);
     CHECK(nm->config().prefix_cache == true);
 }
 

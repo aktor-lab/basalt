@@ -292,6 +292,10 @@ class NemoChonk(Dialect):
     call_newlines = 0
     image_pad = IMG
     image_start = ""
+    vision_unsupported = (
+        "NemoChonk Pixtral vision runtime is not yet implemented in Basalt "
+        "(the 3.34 GB vision/pixtral weights are already bundled in the .basalt pack; drop --vision for text serving)"
+    )
     default_sampling = dict(DEFAULT_SAMPLING)
     caps = {
         "supports_tool_calls": True,
