@@ -416,6 +416,24 @@ __device__ __forceinline__ u32x8 ld_v8_u32_ef(const void* ptr) {
     return out;
 }
 
+// 4-instruction 4x4 transpose across lanes tig = 0..3 inside each 4-lane group:
+// lane tig holds a[0..3] from KS = tig and receives out[ks] = (lane ks's a[tig]).
+__device__ __forceinline__ void transpose4x4_subwarp(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int tig, uint32_t (&out)[4]) {
+    const uint32_t p0 = __shfl_xor_sync(0xFFFFFFFFu, (tig & 1) ? a0 : a1, 1);
+    const uint32_t p1 = __shfl_xor_sync(0xFFFFFFFFu, (tig & 1) ? a2 : a3, 1);
+    const uint32_t b0 = (tig & 1) ? p0 : a0;
+    const uint32_t b1 = (tig & 1) ? a1 : p0;
+    const uint32_t b2 = (tig & 1) ? p1 : a2;
+    const uint32_t b3 = (tig & 1) ? a3 : p1;
+    const uint32_t q0 = __shfl_xor_sync(0xFFFFFFFFu, (tig & 2) ? b0 : b2, 2);
+    const uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFu, (tig & 2) ? b1 : b3, 2);
+    out[0] = (tig & 2) ? q0 : b0;
+    out[1] = (tig & 2) ? q1 : b1;
+    out[2] = (tig & 2) ? b2 : q0;
+    out[3] = (tig & 2) ? b3 : q1;
+}
+
 // 1-warp (32-thread) 256-bit `v8.u32 L1::no_allocate.L2::evict_first` row-streaming planar MXFP8 Tensor Core MMA.
 // Supports CHUNK_B = 8 (1024B/row contiguous 32-lane stream) and CHUNK_B = 4 (512B/row, 2 rows/iter) and CHUNK_B = 1 (128B/row),
 // with PDL early weight fetch overlap and optional ticketed GPU-scope Split-K for small-N shapes.
@@ -790,6 +808,155 @@ __device__ void mxfp8_planar_mma_4w_c8_ksplit_stage(
     }
 }
 
+// Zero-weight-SMEM multi-warp cooperative K-split planar MXFP8 Tensor Core MMA using
+// 256-bit streaming loads + 4x4 subwarp shuffle transpose and PDL early weight preload.
+// Supports any K % 128 == 0 with zero global atomics and deterministic fixed-order reduction.
+template <int NTILES, int WARPS>
+__device__ void mxfp8_planar_mma_nosmem_stage(
+    int row_block,
+    int tok_block,
+    int tid,
+    const uint32_t* __restrict__ x_u32,
+    const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes,
+    const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_scale,
+    float inv_clamp) {
+    constexpr int kTileT = NTILES * 8;
+    __shared__ float s_red[WARPS][16][kTileT];
+
+    const int tok_base = tok_block * kTileT;
+    const int valid_t = min(kTileT, num_tokens - tok_base);
+    const int r0 = row_block * 16;
+    if (r0 >= N) {
+        basalt::kernels::pdl_wait();
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int sfa_row = ((lane & 1) << 3) | group;
+    const int valid_rows = min(16, N - r0);
+    const int n_blocks = K / 128;
+    const int k_u32 = K / 4;
+    const uint8_t* w_base = w_codes + static_cast<size_t>(r0) * K;
+    const uint32_t* ws_base = w_scales_u32 + static_cast<size_t>(r0) * n_blocks;
+    const bool rlo_ok = (group < valid_rows);
+    const bool rhi_ok = (group + 8 < valid_rows);
+
+    float acc[NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    // Issue each warp's first constant weight block before pdl_wait() to overlap DRAM latency with quant_act.
+    u32x8 rlo_first{}, rhi_first{};
+    uint32_t sfa_first = 0u;
+    if (warp < n_blocks) {
+        const size_t col0 = static_cast<size_t>(warp) * 128u + static_cast<size_t>(tig) * 32u;
+        if (rlo_ok) rlo_first = ld_v8_u32_ef(w_base + static_cast<size_t>(group) * K + col0);
+        if (rhi_ok) rhi_first = ld_v8_u32_ef(w_base + static_cast<size_t>(group + 8) * K + col0);
+        if (sfa_row < valid_rows) sfa_first = __ldg(ws_base + static_cast<size_t>(sfa_row) * n_blocks + warp);
+    }
+    basalt::kernels::pdl_wait();
+
+    for (int b = warp; b < n_blocks; b += WARPS) {
+        u32x8 rlo{}, rhi{};
+        uint32_t raw_sfa = 0u;
+        if (b == warp) {
+            rlo = rlo_first;
+            rhi = rhi_first;
+            raw_sfa = sfa_first;
+        } else {
+            const size_t col_off = static_cast<size_t>(b) * 128u + static_cast<size_t>(tig) * 32u;
+            if (rlo_ok) rlo = ld_v8_u32_ef(w_base + static_cast<size_t>(group) * K + col_off);
+            if (rhi_ok) rhi = ld_v8_u32_ef(w_base + static_cast<size_t>(group + 8) * K + col_off);
+            if (sfa_row < valid_rows) raw_sfa = __ldg(ws_base + static_cast<size_t>(sfa_row) * n_blocks + b);
+        }
+        const uint32_t sfa = raw_sfa & ~__vcmpeq4(raw_sfa, 0xFFFFFFFFu);
+
+        uint32_t sfb[NTILES];
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int tk = nt * 8 + group;
+            sfb[nt] = (tk < valid_t) ? __ldg(&xs_u32[static_cast<size_t>(tok_base + tk) * n_blocks + b]) : 0u;
+        }
+
+        uint32_t a0[4], a2[4], a1[4], a3[4];
+        transpose4x4_subwarp(rlo.v[0], rlo.v[1], rlo.v[2], rlo.v[3], tig, a0);
+        transpose4x4_subwarp(rlo.v[4], rlo.v[5], rlo.v[6], rlo.v[7], tig, a2);
+        transpose4x4_subwarp(rhi.v[0], rhi.v[1], rhi.v[2], rhi.v[3], tig, a1);
+        transpose4x4_subwarp(rhi.v[4], rhi.v[5], rhi.v[6], rhi.v[7], tig, a3);
+
+        auto do_ks = [&]<int KS>() {
+            uint32_t af[4] = {a0[KS], a1[KS], a2[KS], a3[KS]};
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tk = nt * 8 + group;
+                uint32_t b0v = 0u, b1v = 0u;
+                if (tk < valid_t) {
+                    const uint32_t* xp = x_u32 + static_cast<size_t>(tok_base + tk) * k_u32 + b * 32 + KS * 8;
+                    b0v = __ldg(xp + tig);
+                    b1v = __ldg(xp + 4 + tig);
+                }
+                mma_mxfp8_m16n8k32<KS>(acc[nt], af, b0v, b1v, sfa, sfb[nt]);
+            }
+        };
+        do_ks.template operator()<0>();
+        do_ks.template operator()<1>();
+        do_ks.template operator()<2>();
+        do_ks.template operator()<3>();
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        s_red[warp][group][nt * 8 + tig * 2] = acc[nt][0];
+        s_red[warp][group][nt * 8 + tig * 2 + 1] = acc[nt][1];
+        s_red[warp][group + 8][nt * 8 + tig * 2] = acc[nt][2];
+        s_red[warp][group + 8][nt * 8 + tig * 2 + 1] = acc[nt][3];
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < 16 * valid_t; idx += WARPS * 32) {
+        const int r = idx & 15;
+        const int tl = idx >> 4;
+        if (r0 + r < N) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) sum += s_red[w][r][tl];
+            y_bf16[static_cast<size_t>(tok_base + tl) * N + r0 + r] = apply_epilogue_bf16(sum, clamp_scale, inv_clamp);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) mxfp8_planar_mma_n8_8w_nosmem_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, int num_tokens, int N, int K, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_nosmem_stage<1, 8>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(256) mxfp8_planar_mma_n16_8w_nosmem_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, int num_tokens, int N, int K, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_nosmem_stage<2, 8>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
 extern "C" __global__ void __launch_bounds__(128, 4) mxfp8_planar_mma_n8_4w_c8_ksplit_kernel(
     const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
     const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
@@ -958,6 +1125,23 @@ void launch_mxfp8_planar_mma_bf16(
     }
 
     const int row_blocks = (N + kMmaRowsPerWarp - 1) / kMmaRowsPerWarp;
+    const bool wide_sm = (cached_sm_count >= 120);
+    if (wide_sm && num_tokens <= 16) {
+        const dim3 grid(static_cast<unsigned>(row_blocks), 1u, 1u);
+        if (num_tokens <= 8) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n8_8w_nosmem_kernel, grid, dim3(256), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16,
+                num_tokens, N, K, clamp_relu2_scale, inv_clamp);
+        } else {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n16_8w_nosmem_kernel, grid, dim3(256), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16,
+                num_tokens, N, K, clamp_relu2_scale, inv_clamp);
+        }
+        return;
+    }
+
     const bool high_sm = (cached_sm_count >= 96);
     const bool has_splitk = (splitk_scratch != nullptr && tickets_scratch != nullptr);
     const int n_chunks_c4 = n_blocks / 4;

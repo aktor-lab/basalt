@@ -769,7 +769,7 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
         }
         if (!unify_t1_with_mtp && T >= 2 && T <= 4 && (K % 128) == 0 &&
             ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u) &&
-            ((compact_gpu_ && K <= 4096) || (N >= 16384 && K == 3072))) {
+            (compact_gpu_ && K <= 4096)) {
             launch_mxfp8_planar_fused_t4_bf16(
                 x, static_cast<const uint8_t*>(w->ptr), y, T, N, K, clamp_relu2_scale, stream_);
             return {};
