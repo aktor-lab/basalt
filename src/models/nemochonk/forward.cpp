@@ -5,6 +5,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/log.hpp"
 #include "models/nemochonk/kernels/dsa_sparse_mqa.hpp"
 #include "models/nemochonk/kernels/exl3_linear.hpp"
@@ -521,6 +522,7 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     ok &= alloc_dev(h_final_, static_cast<size_t>(C) * D);
     ok &= alloc_dev(window_final_h_, static_cast<size_t>(W) * D);
     ok &= alloc_dev(last_trunk_h_, D);
+    g_n_embd_ = D;
 
     bool has_unfused_gdp = false;
     bool has_overlay_gdp = false;
@@ -3255,15 +3257,126 @@ model::Result NemoChonkForward::draft(int32_t anchor, int64_t pos, int max_n,
     return draft_batch(&self, &anchor, &pos, &max_n, 1, &out_ids, &out_conf);
 }
 
-void NemoChonkForward::fill_running_state(core::RunningState& s) const {
+bool NemoChonkForward::sync_lead_stream() const {
+    if (last_exec_fwd_ == nullptr || last_exec_fwd_ == this) return true;
+    return cudaStreamSynchronize(last_exec_fwd_->stream_) == cudaSuccess;
+}
+
+model::Result NemoChonkForward::fill_running_state(core::RunningState& s) const {
+    // before sync_gdp_slot0's rollback on stream_, and the engine's copies there
+    if (!sync_lead_stream()) return cuda_err("running state: batch stream sync");
     sync_gdp_slot0(const_cast<NemoChonkForward*>(this));
     s = core::RunningState{};
     s.stream = stream_;
-    s.regions.reserve(static_cast<size_t>(n_gdp_) * 2);
+    s.regions.reserve(static_cast<size_t>(n_gdp_) * 2 + 1);
     for (int gi = 0; gi < n_gdp_; ++gi) {
         s.regions.push_back({ssm_state_[static_cast<size_t>(gi)], gdp_ssm_elems_ * sizeof(float)});
         s.regions.push_back({conv_state_[static_cast<size_t>(gi)], gdp_conv_elems_ * sizeof(__nv_bfloat16)});
     }
+    // MTP continuity (running_extra_bytes): whether last_trunk_h_ holds the last committed token's row, and the row
+    s.head.assign(1, has_prev_h_ ? 1 : 0);
+    if (last_trunk_h_ != nullptr) s.regions.push_back({last_trunk_h_, static_cast<size_t>(g_n_embd_) * sizeof(__nv_bfloat16)});
+    return {};
+}
+
+// ---- conversation parking (see forward.hpp)
+namespace {
+constexpr int kParkFormat = 0x4E43;   // "NC": NemoChonk's own cell layout (indexer K in k, KV in v)
+struct ParkLayer {
+    uint8_t* k;
+    size_t k_row;
+    uint8_t* v;
+    size_t v_row;
+};
+}  // namespace
+
+static std::vector<ParkLayer> park_layers(const std::vector<uint8_t*>& idx, const std::vector<uint8_t*>& kv,
+                                          uint8_t* mtp_idx, void* mtp_kv) {
+    std::vector<ParkLayer> out;
+    for (size_t d = 0; d < idx.size() && d < kv.size(); ++d) out.push_back({idx[d], kIdxKBytesPerTok, kv[d], kDsaKvBytesPerTok});
+    if (mtp_idx != nullptr && mtp_kv != nullptr)
+        out.push_back({mtp_idx, kIdxKBytesPerTok, static_cast<uint8_t*>(mtp_kv), kMtpKvElemsPerTok * sizeof(__nv_bfloat16)});
+    return out;
+}
+
+size_t NemoChonkForward::cells_bytes(int64_t positions) const {
+    if (positions <= 0) return 0;
+    // no more than the caches hold (save_cells refuses a position past them), so the sum cannot overflow.  Not SIZE_MAX:
+    // the callers add the running state's bytes to it
+    const size_t cells = static_cast<size_t>(std::min(positions, max_context_));
+    size_t n = 0;
+    for (const ParkLayer& l : park_layers(dsa_idx_k_cache_, dsa_kv_cache_, mtp_idx_k_cache_, mtp_kv_cache_bf16_))
+        n += (l.k_row + l.v_row) * cells;
+    return n;
+}
+
+bool NemoChonkForward::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, std::string& err) const {
+    kv.clear();
+    if (!initialized_) { err = "nemochonk: forward not initialized"; return false; }
+    if (positions < 0 || positions > max_context_) { err = "nemochonk: positions past the context"; return false; }
+    if (!sync_lead_stream() || cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "nemochonk: stream sync before saving cells failed";
+        return false;
+    }
+    for (const ParkLayer& l : park_layers(dsa_idx_k_cache_, dsa_kv_cache_, mtp_idx_k_cache_, mtp_kv_cache_bf16_)) {
+        core::ConversationKv c;
+        c.format = kParkFormat;
+        c.page_size = 1;
+        c.cells = positions;
+        c.heads = 1;
+        c.head_dim = static_cast<int64_t>(l.v_row);
+        c.k.resize_for_overwrite(static_cast<size_t>(positions) * l.k_row);
+        c.v.resize_for_overwrite(static_cast<size_t>(positions) * l.v_row);
+        const auto down = [&](uint8_t* dev, size_t row, core::ConversationBuffer& to) {
+            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+                return core::cells_copy(p, dev, at, n, row, 0, true);
+            });
+        };
+        if (!down(l.k, l.k_row, c.k) || !down(l.v, l.v_row, c.v)) {
+            kv.clear();
+            err = "nemochonk: reading a cache back failed";
+            return false;
+        }
+        kv.push_back(std::move(c));
+    }
+    return true;
+}
+
+bool NemoChonkForward::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions, std::string& err) {
+    if (!initialized_) { err = "nemochonk: forward not initialized"; return false; }
+    if (positions < 0 || positions > max_context_) { err = "nemochonk: positions past the context"; return false; }
+    const std::vector<ParkLayer> layers = park_layers(dsa_idx_k_cache_, dsa_kv_cache_, mtp_idx_k_cache_, mtp_kv_cache_bf16_);
+    if (kv.size() != layers.size()) { err = "nemochonk: a parked conversation has other caches"; return false; }
+    // every layer is checked before the first copy: a bad one leaves the caches as they are
+    const auto holds = [](const core::ConversationBuffer& b, int64_t cells, size_t row) {   // exactly `cells` rows
+        return b.size() % row == 0 && b.size() / row == static_cast<size_t>(cells);
+    };
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const ParkLayer& l = layers[i];
+        const core::ConversationKv& c = kv[i];
+        if (c.format != kParkFormat || c.page_size != 1 || c.heads != 1 || c.head_dim != static_cast<int64_t>(l.v_row) ||
+            c.cells < positions || !holds(c.k, c.cells, l.k_row) || !holds(c.v, c.cells, l.v_row) ||
+            !c.k_scale.empty() || !c.v_scale.empty() || !c.pooled.empty()) {
+            err = "nemochonk: a parked conversation has other caches";
+            return false;
+        }
+    }
+    if (!sync_lead_stream() || cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "nemochonk: stream sync before restoring cells failed";
+        return false;
+    }
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const ParkLayer& l = layers[i];
+        const core::ConversationKv& c = kv[i];
+        const size_t kb = static_cast<size_t>(positions) * l.k_row, vb = static_cast<size_t>(positions) * l.v_row;
+        const auto up = [&](uint8_t* dev, size_t row, const core::ConversationBuffer& from, size_t bytes) {
+            return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                return core::cells_copy(const_cast<uint8_t*>(p), dev, at, n, row, 0, false);
+            });
+        };
+        if (!up(l.k, l.k_row, c.k, kb) || !up(l.v, l.v_row, c.v, vb)) { err = "nemochonk: writing a cache back failed"; return false; }
+    }
+    return true;
 }
 
 }  // namespace basalt::models::nemochonk

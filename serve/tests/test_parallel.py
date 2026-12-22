@@ -963,6 +963,22 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(sorted(set(slots)), ["0", "1"])
         self.assertEqual(slots[2:], slots[:2] * 3, slots)         # each conversation returns to its own slot
 
+    def test_a_request_left_alone_goes_back_to_solo_in_its_own_slot(self):
+        """PMATCH matches the held prompt without the tokens generated since, so the request's own slot looks partly
+        covered: what its own run left there counts, and the solo run continues in place."""
+        self.start(2, slot_cache=True, slot0_solo=True, solo_any=True)
+        res = {}
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        time.sleep(0.05)
+        self.chat("short", max_tokens=200)
+        long.join(30)
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        runs = [x.split() for x in self.log.read_text().splitlines()]
+        self.assertEqual(runs[-1][0], "SGEN", runs)               # alone again: solo
+        mine = max((r for r in runs if r[0] == "BGEN"), key=lambda r: int(r[2]))   # the long one's batch run
+        self.assertEqual(runs[-1][1], mine[1], runs)              # in the slot that run left its conversation in
+
     def test_a_short_request_beside_a_large_idle_conversation_keeps_its_kv(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, share_head=True, ready=200000)
         a = [{"role": "user", "content": "conversation A " + "a" * 20000}, {"role": "assistant", "content": "ok, done."}]
@@ -1398,6 +1414,76 @@ class RestartRaces(unittest.TestCase):
         self.assertTrue(bgen_cmds[0].startswith("BGEN 1 "), bgen_cmds)
         self.assertTrue(e.slot_busy[0])
         self.assertFalse(e.slot_busy[1])
+
+    def test_what_a_request_left_in_a_slot_is_forgotten_when_the_engine_restarts(self):
+        """The slot epochs start over with the engine, so one noted before a restart can match again: the slot then
+        holds another request's conversation, which must not be taken for this request's own."""
+        import queue
+        from serve.engine.process import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.slot_ends = 0
+        e.batch = 2
+        e.max_context = 4096
+        e.info = {"slot0_solo": 1, "solo_any_slot": 1, "slot_cache": 1}
+        e.gen = 1
+        e.slot_busy = [False, False]
+        e.slot_held = [0, 0]
+        e.slot_epoch = [0, 0]
+        e.slot_used = [1.0, 0.0]        # slot 1 is taken first
+        e.slot_order = [0, 1]
+        e.slot_owner = {}
+        e.slot_thread = [None, None]
+        e.slot_q = [queue.Queue(), queue.Queue()]
+        e.slot_live = [None, None]
+        e.waiting = 1                   # another request waits: a batch slot first
+        e.ctl_epoch = 0
+        e._yielded = None
+
+        sent, noted, takes = [], [], [0]
+        e.alive = lambda: True
+        e.eos_ids = lambda: set()
+        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._meet = lambda handle, born: [0, 0]
+
+        def fake_send(line):
+            sent.append(line)
+            if line.startswith("BSTOP "):
+                e.slot_q[1].put("BDONE 1 3 cancel 1.0")
+
+        def fake_take_control(cancel, prompt_size, after_epoch=None):
+            takes[0] += 1
+            if takes[0] == 2:           # back to solo: the engine has restarted, and slot 1 served another request
+                noted.append(e.slot_epoch[1])
+                e.gen = 2
+                e.slot_held, e.slot_epoch = [0, 2], [0, noted[0]]
+            e.ctl.acquire()
+            if False:
+                yield None
+            return True
+
+        def fake_control(cancel, on_tok, **kw):
+            on_tok(7)
+            if e._ctl_mode == "batch":
+                e._ctl_result = ("badm", True, False)
+                e.waiting = 0           # and is alone after it
+                e.slot_q[1].put("BT 1 8 9")
+            else:
+                e.last = {"finish": "stop"}
+            if False:
+                yield None
+
+        e._send = fake_send
+        e._take_control = fake_take_control
+        e._control = fake_control
+        cancel = threading.Event()
+        list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 400, {}, cancel, None, None, None))
+        runs = [s.split()[:2] for s in sent if s.startswith(("BGEN ", "SGEN "))]
+        self.assertGreater(noted[0], 0)
+        self.assertEqual(runs, [["BGEN", "1"], ["SGEN", "0"]], sent)   # the empty slot, not the other conversation's
 
     def test_waiter_refreshes_pmatch_after_busy_slot_finishes(self):
         """A waiter that ran PMATCH while all slots were busy re-runs PMATCH once a slot finishes with cached state."""

@@ -1429,6 +1429,7 @@ class ProcessEngine:
         left = int(max_new)
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
+        own: dict[int, tuple[int, int]] = {}   # slot -> (tokens, epoch): what this request's own last run left there
         handle = held["handle"]
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
@@ -1437,6 +1438,7 @@ class ProcessEngine:
                 handle, _ = self._hold_prompt(ids, embeddings)
                 held.update(handle=handle, gen=self.gen)
                 meet, epoch = [], []
+                own.clear()             # the epochs start over with the engine: an old one could match again
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
                 meet = self._meet(handle, self.gen)
@@ -1455,10 +1457,17 @@ class ProcessEngine:
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
         def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
-            return [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+            covers = [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+            # PMATCH matches the held prompt without the tokens generated since: what this request's own run left
+            # in a slot (all of it the prompt goes on from) counts while that slot has not moved on
+            for b, (t, e) in own.items():
+                if b < len(covers) and e == self.slot_epoch[b]:
+                    covers[b] = max(covers[b], t)
+            return covers
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
+            own[slot] = (self.slot_held[slot], self.slot_epoch[slot])
         ok = yield from self._take_control(cancel, size())
         if not ok:
             return

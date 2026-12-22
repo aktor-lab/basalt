@@ -7,7 +7,9 @@ namespace basalt::program::serve {
 const std::vector<int32_t>* Runtime::idle_ids(int b) const {
     if (b < 0 || (size_t) b >= bs.size() || bs[(size_t) b].active) return nullptr;
     // slot 0 beside a solo session holds that session's conversation in place
-    if (b == 0 && slot0_solo() && live_ok && !live.empty()) return &live;
+    // ...unless batch slot 0 holds a newer one: a batch run there replaced the solo session's state (bs[0] cached
+    // wins over `live`, as request_restore.cpp takes it)
+    if (b == 0 && slot0_solo() && !bs[0].cached && live_ok && !live.empty()) return &live;
     return bs[(size_t) b].cached && !bs[(size_t) b].ids.empty() ? &bs[(size_t) b].ids : nullptr;
 }
 
@@ -25,7 +27,7 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
         // inside what the slot's ids share, so a system prompt both conversations start with names neither.
-        const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
+        const auto& cks = b == 0 && slot0_solo() && !bs[0].cached && live_ok && !live.empty() ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
             if (cl > match && cl <= shared && cl < n &&

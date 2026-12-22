@@ -2,6 +2,7 @@
 #include "models/nemochonk/session.hpp"
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/log.hpp"
 #include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/meta.hpp"
 
@@ -57,7 +58,7 @@ int NemoChonkSession::effective_mtp_depth(double vram_hit_rate) const {
 }
 
 size_t NemoChonkSession::running_bytes() const {
-    return model_.config().prefix_cache ? gdp_state_bytes_ : 0;
+    return model_.config().prefix_cache ? gdp_state_bytes_ + (fwd_ ? fwd_->running_extra_bytes() : 0) : 0;
 }
 
 model::Result NemoChonkSession::running_state(int64_t pos, bool save, core::RunningState& s) {
@@ -69,7 +70,7 @@ model::Result NemoChonkSession::running_state(int64_t pos, bool save, core::Runn
         return {model::Status::Refused, "nemochonk: checkpoint position out of bounds"};
     }
     if (fwd_) {
-        fwd_->fill_running_state(s);
+        return fwd_->fill_running_state(s);
     } else {
         s = core::RunningState{};
     }
@@ -77,9 +78,41 @@ model::Result NemoChonkSession::running_state(int64_t pos, bool save, core::Runn
 }
 
 model::Result NemoChonkSession::running_restored(int64_t pos, const uint8_t* head) {
-    (void) head;
     current_pos_ = pos;
-    if (fwd_) fwd_->set_committed_pos(pos);
+    if (fwd_) {
+        fwd_->set_committed_pos(pos);
+        fwd_->restore_prev_h(head != nullptr && head[0] != 0);
+    }
+    return {};
+}
+
+size_t NemoChonkSession::cells_bytes(int64_t positions) const {
+    return fwd_ && model_.config().prefix_cache ? fwd_->cells_bytes(positions) : 0;
+}
+
+// The cells of a conversation that leaves the session (parked to RAM or disk, or a preempted slot). Its running state is
+// running_state's; together they let it come back without reading the prompt again.
+model::Result NemoChonkSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (!model_.config().prefix_cache) return {model::Status::NotImplemented, "nemochonk: --prefix-cache is disabled"};
+    if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
+    if (positions > current_pos_) return {model::Status::Refused, "nemochonk: cells past the session's position"};
+    if (positions != current_pos_)
+        basalt::log::warn("nemochonk", "save_cells at %lld while the session is at %lld", (long long) positions,
+                          (long long) current_pos_);
+    std::string e;
+    if (!fwd_->save_cells(kv, positions, e)) return {model::Status::Error, e};
+    return {};
+}
+
+// The engine then restores the running state (running_state at `positions`, then running_restored), so the session's
+// position moves to `positions` first: running_state refuses a position past it.
+model::Result NemoChonkSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (!model_.config().prefix_cache) return {model::Status::NotImplemented, "nemochonk: --prefix-cache is disabled"};
+    if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
+    std::string e;
+    if (!fwd_->restore_cells(kv, positions, e)) return {model::Status::Error, e};
+    current_pos_ = positions;
+    fwd_->set_committed_pos(positions);
     return {};
 }
 
