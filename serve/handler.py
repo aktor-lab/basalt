@@ -533,14 +533,19 @@ def make_handler(target: Service | Router):
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
-                    return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
+                    return self._json(503, {"status": "starting", "loaded": False, "loading": True,
+                                            "service": "basalt", "api_key": bool(shared.api_key),
                                             "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
                 shown = router.shown()
                 load = shown.load_progress()
-                self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                                 "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                                 "percent": load.get("percent") if load else None, "swap": router.swap_status()})
+                is_loaded = bool(shown.loaded()) and not bool(shown.loading)
+                code = 200 if is_loaded else 503
+                status_text = "ok" if is_loaded else "loading"
+                headers = None if is_loaded else {"Retry-After": str(RETRY_AFTER_S)}
+                self._json(code, {"status": status_text, "max_context": shown.engine.max_context, "model": shown.model,
+                                  "images": shown.vision is not None, "api_key": bool(shared.api_key),
+                                  "loaded": is_loaded, "loading": shown.loading, "service": "basalt",
+                                  "percent": load.get("percent") if load else None, "swap": router.swap_status()}, headers)
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return

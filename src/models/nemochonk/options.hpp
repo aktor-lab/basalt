@@ -10,6 +10,13 @@ namespace basalt::models::nemochonk {
 enum class DraftLmHeadMode { Bf16, Q80Screen };
 enum class VisionMode { Off, Dynamic };
 
+/// Keep homes on the main card (single expert copy) for text-only mode and for --vision dynamic on
+/// integrated/unified-memory GPUs unless an explicit host-RAM budget override is provided.
+inline bool resolve_keep_homes(VisionMode mode, bool integrated_gpu, bool explicit_ram_budget) {
+    if (mode == VisionMode::Off) return true;
+    return integrated_gpu && !explicit_ram_budget;
+}
+
 struct NemoChonkOptions final : program::CommonOptions {
     DraftLmHeadMode draft_lm_head = DraftLmHeadMode::Q80Screen;
     bool shortcut_moe_overlap = true;

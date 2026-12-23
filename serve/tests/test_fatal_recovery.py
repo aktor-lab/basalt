@@ -75,10 +75,16 @@ class FatalRecovery(unittest.TestCase):
                 with urllib.request.urlopen(req,timeout=5) as r:return r.read().decode()
             text=post()
             self.assertIn('"error"',text);self.assertTrue(text.rstrip().endswith('data: [DONE]'))
-            with urllib.request.urlopen(base+'/health',timeout=5) as r:self.assertFalse(json.load(r)['loaded'])
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(base+'/health',timeout=5)
+            self.assertEqual(cm.exception.code, 503)
+            h0 = json.loads(cm.exception.read())
+            self.assertEqual((h0['status'], h0['loaded']), ('loading', False))
             body['stream']=False
             self.assertEqual(json.loads(post())['usage']['completion_tokens'],1)
-            with urllib.request.urlopen(base+'/health',timeout=5) as r:self.assertTrue(json.load(r)['loaded'])
+            with urllib.request.urlopen(base+'/health',timeout=5) as r:
+                h1 = json.load(r)
+                self.assertEqual((r.status, h1['status'], h1['loaded']), (200, 'ok', True))
         finally:
             http.shutdown();http.server_close();svc.engine.close()
     def test_batch_timeout_signature_also_invalidates_engine(self):

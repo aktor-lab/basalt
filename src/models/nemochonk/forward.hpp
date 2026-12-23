@@ -90,6 +90,7 @@ public:
     model::Result set_logit_bias(const float* bias);
     bool has_logit_bias() const { return logit_bias_on_ && d_logit_bias_ != nullptr; }
     model::Result copy_logits(int row, float* out) const;
+    model::Result resample_row(int row, const float* bias, int32_t& token);
 
     /// Run sequential MoE MTP (`mtp_layers.0`) up to `max_n` drafts (zero-sync CUDA-Graphed when VRAM-resident,
     /// returning real calibrated softmax confidences).
@@ -133,6 +134,7 @@ public:
         has_prev_h_ = false;
         last_draft_valid_ = false;   // drafts of whatever the session held before
         last_window_n_ = 0;
+        last_logit_rows_ = 0;
     }
     /// The running state's head (has_prev_h_) and extra region (last_trunk_h_) beside the GDP state: MTP continuity.
     size_t running_extra_bytes() const { return 1 + (last_trunk_h_ != nullptr ? static_cast<size_t>(g_n_embd_) * 2 : 0); }
@@ -382,6 +384,8 @@ private:
     float* d_local_z_ = nullptr;              // [kMaxWindowTokens] TP local softmax partition / prob
     float* d_logit_bias_ = nullptr;           // [n_vocab] optional request logit bias
     bool logit_bias_on_ = false;
+    mutable float* d_mask_ = nullptr;         // [n_vocab] grammar redraw mask (never overwrites d_logit_bias_)
+    mutable int32_t* d_resample_pick_ = nullptr;  // [1] dedicated output for resample_row
     int32_t* d_picks_ = nullptr;              // [kMaxWindowTokens]
     float* d_argmax_val_ = nullptr;           // [kMaxWindowTokens * kArgmaxSplits]
     int32_t* d_argmax_idx_ = nullptr;         // [kMaxWindowTokens * kArgmaxSplits]
@@ -423,10 +427,16 @@ private:
     int64_t last_draft_pos_ = -1;
     int32_t last_draft_token_ = -1;
     int last_window_n_ = 0;
+    int last_logit_rows_ = 0;                 // rows with valid logits in last_exec_fwd_ (kept after T==1 auto-commit)
     int last_window_logit_off_ = 0;
     int last_batch_total_rows_ = 0;
     bool last_logits_screened_ = false;
+    mutable uint64_t screened_rows_materialized_ = 0;
     NemoChonkForward* last_exec_fwd_ = nullptr;
+    kernels::SamplerParams last_sampling_{};
+    std::vector<int32_t> last_history_;
+    int last_history_len_ = 0;
+    uint64_t resample_draws_ = 0;
     int64_t last_window_pos_ = 0;
     bool last_window_has_snaps_ = false;
     bool last_window_cold_ = false;

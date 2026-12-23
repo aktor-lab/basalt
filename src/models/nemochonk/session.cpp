@@ -462,6 +462,11 @@ model::Result NemoChonkSession::copy_logits(int row, float* out) {
     return fwd_->copy_logits(row, out);
 }
 
+model::Result NemoChonkSession::resample_row(int row, const float* bias, int32_t& token) {
+    if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
+    return fwd_->resample_row(row, bias, token);
+}
+
 model::ModelSession::ExpertCounts NemoChonkSession::expert_counts() const {
     ExpertCounts c;
     if (const core::ExpertTier* t = model_.tier()) {

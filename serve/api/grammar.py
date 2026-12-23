@@ -1,10 +1,10 @@
 """The `grammar` key of an engine request: what the engine builds its constraint from.
 
-Sent only for a request with tools or a JSON response format, and only when the server option is on or the request
-sets strict: true on the schema or on a tool function. A JSON format with tools offered (tool_choice auto) holds the
-answer to tool calls or the JSON value; a forced call keeps the tools grammar alone. For a model that thinks in blocks
-of its reply, a request whose thinking is off also says "think": false (Service.run): it answers at once. Without any
-grammar that request sends {"kind": "text", "calls": <tools offered>, "think": false}."""
+Sent only for a request with tools or a JSON response format, and only when the server option is on (`--grammar`,
+default; `--no-grammar` disables grammar on all requests, including `strict: true`). A JSON format with tools offered
+(tool_choice auto) holds the answer to tool calls or the JSON value; a forced call keeps the tools grammar alone. For a
+model that thinks in blocks of its reply, a request whose thinking is off also says "think": false (Service.run): it
+answers at once. Without any grammar that request sends {"kind": "text", "calls": <tools offered>, "think": false}."""
 from __future__ import annotations
 
 import json
@@ -15,15 +15,6 @@ REQUEST_KEY = "_grammar"        # in the request dict handed to the engine
 GPROMPT_KEY = "_gprompt"        # token count of the original prompt when generated/forced tokens follow it
 
 
-def _strict(value) -> bool:
-    """True when a tool list (any API shape, namespaces included) or a schema spec has strict: true."""
-    if isinstance(value, dict):
-        return value.get("strict") is True or _strict(value.get("function")) or _strict(value.get("tools"))
-    if isinstance(value, list):
-        return any(_strict(v) for v in value)
-    return False
-
-
 def _as_function(tool: dict) -> dict:
     """A tool in the OpenAI function-object shape."""
     return tool if tool.get("type") == "function" and isinstance(tool.get("function"), dict) \
@@ -32,16 +23,19 @@ def _as_function(tool: dict) -> dict:
 
 def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) -> dict | None:
     """The `grammar` value for a request, or None. `tools`: the tools offered (None when there are none or
-    tool_choice is none); `raw_tools`: the request's tools as received, for strict; `response_format`: the chat
-    path's shape ({"type": "json_schema", "json_schema": {...}} or {"type": "json_object"}), None for text.
+    tool_choice is none); `raw_tools`: the request's tools as received; `response_format`: the chat path's shape
+    ({"type": "json_schema", "json_schema": {...}} or {"type": "json_object"}), None for text.
+    When `enabled` is False (--no-grammar), returns None for every request including `strict: true`.
     A JSON format with tools under tool_choice auto: the answer is tool calls or the JSON value."""
+    del raw_tools
+    if not enabled:
+        return None
     answer = None
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind == "json_schema":
         spec = response_format.get("json_schema") or {}
-        if enabled or spec.get("strict") is True:
-            answer = {"kind": "json_schema", "schema": spec["schema"]}
-    elif kind == "json_object" and enabled:
+        answer = {"kind": "json_schema", "schema": spec["schema"]}
+    elif kind == "json_object":
         answer = {"kind": "json_object"}
     if not tools:
         return answer
@@ -49,12 +43,10 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
     kind_tc, forced_name = tool_choice_of(tool_choice)
     if answer and kind_tc == "auto":
         return dict(answer, tools=calls)
-    if enabled or _strict(raw_tools):
-        tc = "auto" if tool_choice is None else tool_choice
-        if kind_tc == "named" and isinstance(tool_choice, dict) and tool_choice.get("namespace"):
-            tc = {"type": "function", "function": {"name": forced_name}}
-        return {"kind": "tools", "tools": calls, "tool_choice": tc}
-    return None
+    tc = "auto" if tool_choice is None else tool_choice
+    if kind_tc == "named" and isinstance(tool_choice, dict) and tool_choice.get("namespace"):
+        tc = {"type": "function", "function": {"name": forced_name}}
+    return {"kind": "tools", "tools": calls, "tool_choice": tc}
 
 
 def unenforced(enabled: bool, response_format) -> bool:

@@ -44,6 +44,7 @@ public:
     model::Result set_logit_bias(const float* bias) override;
     bool slot_logit_bias() const override { return true; }
     model::Result copy_logits(int row, float* out) override;
+    model::Result resample_row(int row, const float* bias, int32_t& token) override;
 
     /// Prefix-cache checkpoint support (GDP recurrent SSM + conv1d states across 32 M layers).
     size_t running_bytes() const override;

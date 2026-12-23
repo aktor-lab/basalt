@@ -620,12 +620,12 @@ class Service:
     def require_grammar(self, response_format) -> None:
         """A JSON response format the engine would not enforce is refused rather than silently served as free text."""
         if unenforced(self.grammar, response_format):
-            raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
-                             "on this server; start it without --no-grammar, or send strict: true")
+            raise ValueError("response_format json_schema and json_object (structured output) require grammar, "
+                             "which is disabled via --no-grammar; start the server without --no-grammar")
 
     def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
-        """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
-        if not self.grammar_engine:
+        """The engine request's `grammar` value (api.grammar.grammar_spec); None when grammar is off or unsupported."""
+        if not self.grammar or not self.grammar_engine:
             return None
         return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
 
@@ -1177,7 +1177,7 @@ class Service:
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
-                                  "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
+                                  "constrained_decoding": bool(self.grammar and self.grammar_engine), "stream_buffered": False},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -1575,7 +1575,7 @@ class Service:
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
-        if not thinking and self.dialect.thinks_in_blocks and self.grammar_engine:
+        if not thinking and self.dialect.thinks_in_blocks and self.grammar and self.grammar_engine:
             # the grammar guard lets a reply of blocks think only when the request does: a request without a grammar
             # gets the one that only forbids thinking
             spec = (sampling or {}).get(GRAMMAR_KEY)

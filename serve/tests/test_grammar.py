@@ -77,18 +77,22 @@ class GrammarOff(Fixture, unittest.TestCase):
 
     def test_chat_json_format_is_refused(self):
         msgs = [{"role": "user", "content": "hi"}]
-        for fmt in (self.json_schema(), {"type": "json_object"}):
+        for fmt in (self.json_schema(), self.json_schema(strict=True), self.json_schema(strict=False),
+                    {"type": "json_object"}):
             code, err = self.refused("/v1/chat/completions", {"model": "basalt", "messages": msgs, "response_format": fmt})
             self.assertEqual(code, 400)
             self.assertEqual(err["type"], "invalid_request_error")
-            self.assertIn("need grammar enabled", err["message"])
+            self.assertIn("--no-grammar", err["message"])
 
     def test_responses_json_format_is_refused(self):
-        for fmt in ({"type": "json_schema", "name": "s", "schema": SCHEMA}, {"type": "json_object"}):
+        for fmt in ({"type": "json_schema", "name": "s", "schema": SCHEMA},
+                    {"type": "json_schema", "name": "s", "schema": SCHEMA, "strict": True},
+                    {"type": "json_object"}):
             code, err = self.refused("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": fmt}})
             self.assertEqual(code, 400)
             self.assertEqual(err["param"], "text.format")
-            self.assertIn("text.format json_schema and json_object (structured output) need grammar enabled", err["message"])
+            self.assertIn("text.format json_schema and json_object", err["message"])
+            self.assertIn("--no-grammar", err["message"])
 
     def test_anthropic_json_format_is_refused(self):
         code, err = self.refused("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
@@ -96,7 +100,7 @@ class GrammarOff(Fixture, unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertEqual(err["type"], "invalid_request_error")
         self.assertIn("output_config.format json_schema", err["message"])
-        self.assertIn("need grammar enabled", err["message"])
+        self.assertIn("--no-grammar", err["message"])
 
     def test_anthropic_output_format_is_refused(self):
         code, _ = self.refused("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
@@ -106,39 +110,45 @@ class GrammarOff(Fixture, unittest.TestCase):
     def test_responses_text_format_is_allowed(self):
         self.assertIsNone(self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "text"}}}))
 
-    def test_strict_json_schema(self):
-        self.assertEqual(self.chat(response_format=self.json_schema(strict=True)),
-                         {"kind": "json_schema", "schema": SCHEMA})
+    def test_strict_json_schema_is_refused(self):
+        code, err = self.refused("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                                                          "response_format": self.json_schema(strict=True)})
+        self.assertEqual(code, 400)
+        self.assertIn("--no-grammar", err["message"])
 
-    def test_strict_tool(self):
-        g = self.chat(tools=[STRICT_TOOL], tool_choice="required")
-        self.assertEqual(g, {"kind": "tools", "tools": [STRICT_TOOL], "tool_choice": "required"})
+    def test_strict_tool_gets_no_grammar(self):
+        self.assertIsNone(self.chat(tools=[STRICT_TOOL]))
+        self.assertIsNone(self.chat(tools=[STRICT_TOOL], tool_choice="required"))
+        self.assertIsNone(self.chat(tools=[STRICT_TOOL], tool_choice={"type": "function", "function": {"name": "get_weather"}}))
 
-    def test_anthropic_strict_tool(self):
+    def test_anthropic_strict_tool_gets_no_grammar(self):
         g = self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
                                        "tools": [{"name": "get_weather", "strict": True,
                                                   "input_schema": FN["parameters"]}]})
-        self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+        self.assertIsNone(g)
 
     def test_anthropic_tools_without_strict(self):
         self.assertIsNone(self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
                                                      "tools": [{"name": "t", "input_schema": {"type": "object"}}]}))
 
-    def test_responses_strict_tool(self):
+    def test_responses_strict_tool_gets_no_grammar(self):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [{"type": "function", "name": "get_weather", "strict": True,
                                                                    "parameters": FN["parameters"]}]})
-        self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+        self.assertIsNone(g)
 
-    def test_strict_json_format_with_plain_tools(self):
-        g = self.chat(tools=[TOOL], response_format=self.json_schema(strict=True))
-        self.assertEqual(g, {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL]})
+    def test_strict_json_format_with_tools_is_refused(self):
+        code, err = self.refused("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                                                          "tools": [STRICT_TOOL],
+                                                          "response_format": self.json_schema(strict=True)})
+        self.assertEqual(code, 400)
+        self.assertIn("--no-grammar", err["message"])
 
-    def test_responses_strict_schema(self):
-        g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "json_schema", "name": "s",
-                                                                            "schema": SCHEMA, "strict": True}}})
-        self.assertEqual(g, {"kind": "json_schema", "schema": SCHEMA})
+    def test_responses_strict_schema_is_refused(self):
+        code, err = self.refused("/v1/responses", {"model": "basalt", "input": "hi",
+                                                   "text": {"format": {"type": "json_schema", "name": "s",
+                                                                       "schema": SCHEMA, "strict": True}}})
+        self.assertEqual(code, 400)
+        self.assertIn("--no-grammar", err["message"])
 
 
 class GrammarOn(Fixture, unittest.TestCase):
@@ -402,8 +412,10 @@ class EngineStart(unittest.TestCase):
         return seen["args"]
 
     def test_config_file(self):
-        for block in ({"grammar": True}, {"grammar": False}, {}):
-            self.assertEqual(self.engine_args(block), ["--serve", "--gpu", "0", "--grammar", "on"], block)
+        self.assertEqual(self.engine_args({"grammar": True}), ["--serve", "--gpu", "0", "--grammar", "on"])
+        self.assertEqual(self.engine_args({}), ["--serve", "--gpu", "0", "--grammar", "on"])
+        self.assertEqual(self.engine_args({"grammar": False}), ["--serve", "--gpu", "0"])
+        self.assertEqual(self.engine_args({"grammar": True}, ["--no-grammar"]), ["--serve", "--gpu", "0"])
 
     def line(self, block, cli=()):
         import io

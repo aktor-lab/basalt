@@ -255,6 +255,8 @@ NemoChonkForward::~NemoChonkForward() {
     free_dev(d_local_idx_);
     free_dev(d_local_z_);
     free_dev(d_logit_bias_);
+    free_dev(d_mask_);
+    free_dev(d_resample_pick_);
     free_dev(d_picks_);
     free_dev(d_argmax_val_);
     free_dev(d_argmax_idx_);
@@ -763,6 +765,7 @@ void NemoChonkForward::reset_on(NemoChonkForward* target) {
     target->last_draft_pos_ = -1;
     target->last_draft_token_ = -1;
     target->last_window_n_ = 0;
+    target->last_logit_rows_ = 0;
     target->last_window_pos_ = 0;
     target->last_window_has_snaps_ = false;
     target->last_window_tokens_.clear();
@@ -2509,6 +2512,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
     }
     const bool use_2stage_screen = want_2stage_screen && lmhead_screen_scratch_ != nullptr;
     last_logits_screened_ = use_2stage_screen;
+    screened_rows_materialized_ = 0;
 
     // 100%-VRAM-resident CUDA Graph capture/replay (supports BOTH c=1 solo AND c=4 batched decode!)
     last_window_cold_ = false;
@@ -2582,6 +2586,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             if (sl.n_tokens <= 0) continue;
             NemoChonkForward* own = sl.owner;
             own->last_window_n_ = sl.n_tokens;
+            own->last_logit_rows_ = sl.n_tokens;
             own->last_window_pos_ = sl.pos;
             own->last_exec_fwd_ = this;
             own->last_window_has_snaps_ = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
@@ -2600,6 +2605,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             if (sl.n_tokens <= 0) continue;
             NemoChonkForward* own = sl.owner;
             own->last_window_n_ = sl.n_tokens;
+            own->last_logit_rows_ = sl.n_tokens;
             own->last_window_pos_ = sl.pos;
             own->last_exec_fwd_ = this;
             own->last_window_has_snaps_ = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
@@ -2613,6 +2619,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
 
     // Prefill chunk (single session): advance MTP KV incrementally & sync
     const BatchSlice& sl = slices[0];
+    if (sl.owner) sl.owner->last_logit_rows_ = 0;
     if (g.has_mtp && model_.config().mtp_depth > 0) {
         if (has_prev_h_ && sl.pos > 0) {
             if (auto r = advance_mtp_kv(sl.tokens, last_trunk_h_, 1, sl.pos - 1); !r.ok()) return r;
@@ -2634,6 +2641,18 @@ model::Result NemoChonkForward::sample_slice(const model::DecodeRequest& r, int 
     const int T = r.n_tokens;
     const int n_vocab = model_.geo().n_vocab;
     const bool tp_on = (tp_ != nullptr && tp_->enabled());
+    if (target_owner != nullptr) {
+        target_owner->last_sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
+        target_owner->last_sampling_.logit_bias = nullptr;
+        if (r.history != nullptr && r.history_len > 0 && T > 0) {
+            const size_t need = static_cast<size_t>(T) * static_cast<size_t>(r.history_len);
+            target_owner->last_history_.assign(r.history, r.history + need);
+            target_owner->last_history_len_ = r.history_len;
+        } else {
+            target_owner->last_history_.clear();
+            target_owner->last_history_len_ = 0;
+        }
+    }
     const float* slice_logits = d_logits_ + static_cast<size_t>(row_offset) * n_vocab_local_;
     int32_t* slice_picks = d_picks_ + row_offset;
     const bool has_bias = (target_owner != nullptr && target_owner->logit_bias_on_ && target_owner->d_logit_bias_ != nullptr);
@@ -2738,6 +2757,18 @@ model::Result NemoChonkForward::sample_batch(NemoChonkForward* const* owners, co
         const int T = r.n_tokens;
         if (T <= 0) continue;
         NemoChonkForward* own = owners[i];
+        if (own != nullptr) {
+            own->last_sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
+            own->last_sampling_.logit_bias = nullptr;
+            if (r.history != nullptr && r.history_len > 0) {
+                const size_t need = static_cast<size_t>(T) * static_cast<size_t>(r.history_len);
+                own->last_history_.assign(r.history, r.history + need);
+                own->last_history_len_ = r.history_len;
+            } else {
+                own->last_history_.clear();
+                own->last_history_len_ = 0;
+            }
+        }
         const bool has_bias = (own != nullptr && own->logit_bias_on_ && own->d_logit_bias_ != nullptr);
         const bool greedy = (r.sampling == nullptr || r.sampling->greedy || r.sampling->temperature <= 0.0f);
         const bool fg = greedy && !has_bias && r.logits == nullptr &&
@@ -3027,7 +3058,9 @@ model::Result NemoChonkForward::set_logit_bias(const float* bias) {
 
 model::Result NemoChonkForward::copy_logits(int row, float* out) const {
     if (!initialized_ || !out) return {model::Status::Error, "nemochonk: invalid copy_logits call"};
-    if (row < 0 || row >= kMaxWindowTokens) return {model::Status::Refused, "nemochonk: logit row out of range"};
+    if (last_logit_rows_ <= 0 || row < 0 || row >= last_logit_rows_) {
+        return {model::Status::Refused, "nemochonk: logit row out of range"};
+    }
     const size_t n_vocab = static_cast<size_t>(model_.geo().n_vocab);
     const NemoChonkForward* exec = (last_exec_fwd_ != nullptr) ? last_exec_fwd_ : this;
     const int global_row = (last_exec_fwd_ != nullptr && last_exec_fwd_ != this)
@@ -3037,7 +3070,8 @@ model::Result NemoChonkForward::copy_logits(int row, float* out) const {
         return {model::Status::Refused, "nemochonk: logit row out of range"};
     }
     const float* src = exec->d_logits_ + static_cast<size_t>(global_row) * static_cast<size_t>(exec->n_vocab_local_);
-    if (exec->last_logits_screened_) {
+    const uint64_t row_bit = (global_row < 64) ? (1ull << static_cast<unsigned>(global_row)) : 0ull;
+    if (exec->last_logits_screened_ && (row_bit == 0ull || (exec->screened_rows_materialized_ & row_bit) == 0ull)) {
         // Lazy exact full-vocab fallback when grammar redraw or logprobs/PPL requests logits after a screened greedy pass.
         const DevTensor* out_w = model_.tensor("output.weight");
         const int D = model_.geo().n_embd;
@@ -3048,6 +3082,7 @@ model::Result NemoChonkForward::copy_logits(int row, float* out) const {
             !r.ok()) {
             return r;
         }
+        exec->screened_rows_materialized_ |= row_bit;
         src = dst_row;
     }
     if (tp_ && tp_->enabled()) {
@@ -3056,7 +3091,7 @@ model::Result NemoChonkForward::copy_logits(int row, float* out) const {
         }
         float* dst = d_logits_full_ + static_cast<size_t>(global_row) * n_vocab;
         std::string terr;
-        if (!tp_->allgather_f32(src, dst, static_cast<size_t>(n_vocab_local_), stream_, &terr)) {
+        if (!tp_->allgather_f32(src, dst, static_cast<size_t>(n_vocab_local_), exec->stream_, &terr)) {
             return {model::Status::Error, terr};
         }
         src = dst;
@@ -3066,6 +3101,94 @@ model::Result NemoChonkForward::copy_logits(int row, float* out) const {
         cudaStreamSynchronize(exec->stream_) != cudaSuccess) {
         return cuda_err("copy_logits");
     }
+    return {};
+}
+
+model::Result NemoChonkForward::resample_row(int row, const float* bias, int32_t& token) {
+    if (!initialized_ || !bias) return {model::Status::Error, "nemochonk: invalid resample_row call"};
+    if (last_logit_rows_ <= 0) {
+        return {model::Status::Error, "nemochonk: resample_row: no window has run"};
+    }
+    if (row < 0 || row >= last_logit_rows_) {
+        return {model::Status::Error, "nemochonk: resample_row: row " + std::to_string(row) +
+                                          " outside last window (" + std::to_string(last_logit_rows_) + " rows)"};
+    }
+    NemoChonkForward* exec = (last_exec_fwd_ != nullptr) ? last_exec_fwd_ : this;
+    const int global_row = (last_exec_fwd_ != nullptr && last_exec_fwd_ != this)
+                               ? (last_window_logit_off_ + row)
+                               : row;
+    if (global_row < 0 || global_row >= kMaxWindowTokens) {
+        return {model::Status::Error, "nemochonk: resample_row: batch row out of range"};
+    }
+    const int n_vocab = model_.geo().n_vocab;
+    const size_t vocab_bytes = static_cast<size_t>(n_vocab) * sizeof(float);
+    const float* src = exec->d_logits_ + static_cast<size_t>(global_row) * static_cast<size_t>(exec->n_vocab_local_);
+    const uint64_t row_bit = (global_row < 64) ? (1ull << static_cast<unsigned>(global_row)) : 0ull;
+    if (exec->last_logits_screened_ && (row_bit == 0ull || (exec->screened_rows_materialized_ & row_bit) == 0ull)) {
+        const DevTensor* out_w = model_.tensor("output.weight");
+        const int D = model_.geo().n_embd;
+        float* dst_row = exec->d_logits_ + static_cast<size_t>(global_row) * static_cast<size_t>(exec->n_vocab_local_);
+        if (auto r = exec->linear_bf16_to_f32(
+                out_w, exec->h_final_ + static_cast<size_t>(global_row) * D, dst_row, 1, exec->n_vocab_local_, D);
+            !r.ok()) {
+            return r;
+        }
+        exec->screened_rows_materialized_ |= row_bit;
+        src = dst_row;
+    }
+    if (tp_ && tp_->enabled()) {
+        if (!exec->d_logits_full_ &&
+            !alloc_dev(exec->d_logits_full_, static_cast<size_t>(kMaxWindowTokens) * static_cast<size_t>(n_vocab))) {
+            return cuda_err("resample_row allocate TP full logits scratch");
+        }
+        float* dst = exec->d_logits_full_ + static_cast<size_t>(global_row) * static_cast<size_t>(n_vocab);
+        std::string terr;
+        if (!tp_->allgather_f32(src, dst, static_cast<size_t>(exec->n_vocab_local_), exec->stream_, &terr)) {
+            return {model::Status::Error, terr};
+        }
+        src = dst;
+    }
+    if (!exec->d_mask_ && !alloc_dev(exec->d_mask_, static_cast<size_t>(n_vocab))) {
+        return cuda_err("resample_row allocate grammar mask");
+    }
+    if (!exec->d_resample_pick_ && !alloc_dev(exec->d_resample_pick_, 1)) {
+        return cuda_err("resample_row allocate pick buffer");
+    }
+    if (cudaMemcpyAsync(exec->d_mask_, bias, vocab_bytes, cudaMemcpyHostToDevice, exec->stream_) != cudaSuccess) {
+        return cuda_err("resample_row upload grammar mask");
+    }
+    kernels::SamplerParams sp = last_sampling_;
+    sp.logit_bias = exec->d_mask_;
+    sp.counter = last_sampling_.counter + static_cast<uint64_t>(row) + (++resample_draws_) * 1024ull;
+    const int* d_hist = nullptr;
+    int hist_len = 0;
+    if (sp.penalty_last_n > 0 && last_history_len_ > 0 &&
+        last_history_.size() >= static_cast<size_t>(row + 1) * static_cast<size_t>(last_history_len_)) {
+        const size_t need = static_cast<size_t>(last_history_len_);
+        if (need > exec->d_history_cap_) {
+            free_dev(exec->d_history_);
+            if (!alloc_dev(exec->d_history_, need)) return cuda_err("resample_row allocate history");
+            exec->d_history_cap_ = need;
+        }
+        const int32_t* h_row = last_history_.data() + static_cast<size_t>(row) * need;
+        if (cudaMemcpyAsync(exec->d_history_, h_row, need * sizeof(int32_t), cudaMemcpyHostToDevice, exec->stream_) !=
+            cudaSuccess) {
+            return cuda_err("resample_row upload history");
+        }
+        d_hist = exec->d_history_;
+        hist_len = last_history_len_;
+    } else {
+        sp.penalty_last_n = 0;
+    }
+    kernels::sample_tokens(src, 1, n_vocab, d_hist, hist_len, sp, exec->d_resample_pick_, exec->stream_);
+    int32_t got = -1;
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&got, exec->d_resample_pick_, sizeof(int32_t), cudaMemcpyDeviceToHost, exec->stream_) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(exec->stream_) != cudaSuccess) {
+        return cuda_err("resample_row masked draw");
+    }
+    token = got;
     return {};
 }
 

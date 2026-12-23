@@ -666,8 +666,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request with 400")
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=GRAMMAR_DEFAULT,
-                    help="hold every tool call and JSON response format to a grammar in the engine (on by default; a request "
-                         "with strict: true gets it either way); --no-grammar turns it off")
+                    help="hold every tool call and JSON response format to a grammar in the engine (on by default); "
+                         "--no-grammar turns grammar off for all requests (including strict: true tools) and rejects "
+                         "JSON response formats with HTTP 400")
     ap.add_argument("--more-samplers", choices=("on", "off"), default=None,
                     help="on: a request may set tfs, typical, top_a, xtc, dynatemp and smoothing (they need top_k 1..64); "
                          "off (the default) such a request gets a 400. Command line only")

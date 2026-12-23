@@ -78,6 +78,14 @@ class Loading(unittest.TestCase):
         with urllib.request.urlopen(self.base + path, timeout=5) as r:
             return json.loads(r.read().decode())
 
+    def get_status(self, path):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=5) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read().decode())
+
     def post(self, path, body):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -110,7 +118,11 @@ class Loading(unittest.TestCase):
             self.assertEqual(status["load"]["percent"], 42)
         else:
             self.assertNotIn("percent", live["load"])
-        self.assertTrue(self.get("/health")["loading"])
+        h_code, h_body = self.get_status("/health")
+        self.assertEqual(h_code, 503)
+        self.assertEqual(h_body["status"], "loading")
+        self.assertFalse(h_body["loaded"])
+        self.assertTrue(h_body["loading"])
         self.assertEqual(self.get("/v1/models")["data"][0]["status"]["value"], "loading")
 
     def finish(self, t, out):
@@ -119,6 +131,11 @@ class Loading(unittest.TestCase):
         code, body = out[0]
         self.assertEqual(code, 200)
         self.assertIn(body["choices"][0]["finish_reason"], ("stop", "length"))
+        h_code, h_body = self.get_status("/health")
+        self.assertEqual(h_code, 200)
+        self.assertEqual(h_body["status"], "ok")
+        self.assertTrue(h_body["loaded"])
+        self.assertFalse(h_body["loading"])
         self.assertEqual(self.get("/metrics")["live"]["state"], "idle")
         self.assertIsNone(self.get("/metrics")["live"]["load"])
 

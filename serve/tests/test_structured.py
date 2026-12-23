@@ -126,12 +126,14 @@ class Structured(unittest.TestCase):
 
     def test_no_grammar_option_leaves_the_key_out(self):
         self.svc.grammar = False
-        self.chat()
-        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_schema", "schema": STORY_SCHEMA})  # strict: true
         n = len(self.engine.requests)
+        status, body = self.chat()                         # strict: true json_schema is refused with --no-grammar
+        self.assertEqual(status, 400)
+        self.assertIn("--no-grammar", str(body))
+        self.assertEqual(len(self.engine.requests), n)    # refused before the engine
         status, body = self.chat(response_format={"type": "json_object"})
         self.assertEqual(status, 400)
-        self.assertIn("need grammar enabled", str(body))
+        self.assertIn("--no-grammar", str(body))
         self.assertEqual(len(self.engine.requests), n)    # refused before the engine
 
 

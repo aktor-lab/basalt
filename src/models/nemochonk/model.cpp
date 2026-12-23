@@ -3,6 +3,7 @@
 #include "models/nemochonk/model.hpp"
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/log.hpp"
@@ -138,10 +139,19 @@ bool NemoChonkModel::open_tiers(const model::LoadRequest& req, core::LoadPlan& r
     spec.claims_per_row = kClaimsPerRow;
     spec.victim_half_life = kVictimHalfLife;
     spec.admit_margin = kAdmitMargin;
-    // Keep text-only (--vision off) placement unchanged; under --vision dynamic, allow segmented copy lending
-    // so tight-VRAM GPUs can lend base expert slots during image encoding and restore them in images_done().
-    spec.keep_homes = (cfg_.vision_mode == VisionMode::Off);
+    // Keep text-only (--vision off) placement unchanged. Under --vision dynamic on discrete GPUs, allow segmented
+    // copy lending so tight-VRAM cards can lend base expert slots during image encoding and restore them in
+    // images_done(). On integrated/unified-memory GPUs, host RAM and GPU memory share one physical pool, so keep a
+    // single expert copy unless the caller explicitly passed --resident-budget-gib (or --diag-tier-ram).
+    const bool integrated_gpu = core::current_device_integrated();
+    const bool explicit_ram_budget = (req.resident_budget > 0 || req.diag_tier_ram >= 0);
+    spec.keep_homes = resolve_keep_homes(cfg_.vision_mode, integrated_gpu, explicit_ram_budget);
     spec.lend_segment = kExpertLendSeg;
+    if (cfg_.vision_mode == VisionMode::Dynamic && integrated_gpu && !explicit_ram_budget) {
+        basalt::log::info("nemochonk",
+                          "integrated unified-memory GPU: --vision dynamic keeps single-copy experts "
+                          "(pass --resident-budget-gib to override)");
+    }
 
     tier_ = std::make_unique<core::ExpertTier>(std::move(spec));
     core::ExpertTier::Reserve res;

@@ -76,7 +76,7 @@ if(BUILD_TESTING)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer
                 ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    target_link_libraries(nemochonk_pack_test PRIVATE model_nemochonk model_file platform)
+    target_link_libraries(nemochonk_pack_test PRIVATE model_nemochonk model_file grammar platform)
     basalt_cpu_test(NAME nemochonk_pack_test COMMAND nemochonk_pack_test)
 
     add_executable(nemochonk_tp2_math_test

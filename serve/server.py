@@ -339,7 +339,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
-        gwords = grammar_words(known)
+        gwords = grammar_words(known) if (a.grammar or gbnf_grammar) else []
         if not more_samplers and more_samplers_on(sampling_defaults):
             raise ModelError("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
                              + " needs --more-samplers on")

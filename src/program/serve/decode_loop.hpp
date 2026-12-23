@@ -125,10 +125,13 @@ Flow Request::decode_loop(B& b) {
                     },
                     gtok);
                 if (verdict == basalt::program::grammar::Redraw::failed) {
-                    std::printf("ERR %s\n", runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
-                    return Flow::error;
-                }
-                if (verdict == basalt::program::grammar::Redraw::dead) {
+                    basalt::log::error("basalt serve", "%s",
+                                       runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
+                    runtime_.err.clear();
+                    grammar_dead = true;
+                    emit_a = miss - 1;
+                    a = std::max(e0, miss - 1);
+                } else if (verdict == basalt::program::grammar::Redraw::dead) {
                     grammar_dead = true;
                     emit_a = miss - 1;
                     a = std::max(e0, miss - 1);
@@ -144,11 +147,14 @@ Flow Request::decode_loop(B& b) {
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);
             lp_fields.assign((size_t) emit_a + 1, std::string());
             if (!b.row_logprobs(e0, emit_a + 1 - e0, outv.data() + e0, req_logprobs, lp_rows.data())) {
-                std::printf("ERR logprobs: the head logits read failed\n");
-                return Flow::error;
+                basalt::log::error("basalt serve", "logprobs: the head logits read failed");
+                grammar_dead = true;
+                emit_a = e0 - 1;
+                a = e0;
+            } else {
+                for (int i = e0; i <= emit_a; ++i)
+                    lp_fields[(size_t) i] = logprob_fields(lp_rows.data() + (size_t) (i - e0) * S, outv[(size_t) i], req_logprobs);
             }
-            for (int i = e0; i <= emit_a; ++i)
-                lp_fields[(size_t) i] = logprob_fields(lp_rows.data() + (size_t) (i - e0) * S, outv[(size_t) i], req_logprobs);
         }
         if (ppl != nullptr) {   // every row scored and committed
             emit_a = a = T - 1;

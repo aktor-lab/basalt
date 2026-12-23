@@ -2904,14 +2904,16 @@ class SharingTheGpu(unittest.TestCase):
     def test_unload_then_the_next_request_loads(self):
         self.assertEqual(self.req("/unload", {}), (200, {"status": "unloaded"}))
         self.assertFalse(self.engine.alive())
-        self.assertEqual(self.req("/health")[1]["loaded"], False)
+        hs, hb = self.req("/health")
+        self.assertEqual((hs, hb["status"], hb["loaded"]), (503, "loading", False))
         self.assertEqual(self.req("/v1/models")[1]["data"][0]["status"]["value"], "unloaded")
         self.assertEqual(self.req("/unload", {}), (200, {"status": "not loaded"}))
         s, b = self.chat()
         self.assertEqual(s, 200)
         self.assertEqual(b["choices"][0]["message"]["content"], "ok")
         self.assertEqual(self.engine.starts, 1)
-        self.assertEqual(self.req("/health")[1]["loaded"], True)
+        hs, hb = self.req("/health")
+        self.assertEqual((hs, hb["status"], hb["loaded"]), (200, "ok", True))
 
     def test_load_endpoint(self):
         self.svc.unload()

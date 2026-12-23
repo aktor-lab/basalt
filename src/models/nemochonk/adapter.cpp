@@ -48,6 +48,7 @@ public:
         f.fn_open = "";
         f.fn_mid = "[ARGS]";
         f.fn_close = "";
+        f.json_args = true;
         f.trigger = "[TOOL_CALLS]";
         return f;
     }

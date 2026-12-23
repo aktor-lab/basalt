@@ -1,16 +1,22 @@
 // src/models/nemochonk/pack_test.cpp - CPU unit tests for NemoChonk hybrid pattern, v8 non-gated layout,
 // CLI flags, adaptive MTP depth gate, and Tekken v15 pre-tokenizer.
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/platform/system.hpp"
+#include "basalt/program/grammar/grammar.hpp"
+#include "basalt/program/grammar/guard.hpp"
+#include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
 #include "models/nemochonk/adapter.hpp"
 #include "models/nemochonk/meta.hpp"
 #include "models/nemochonk/model.hpp"
 #include "models/nemochonk/options.hpp"
 #include "models/nemochonk/pack.hpp"
+#include "models/nemochonk/session.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -237,6 +243,178 @@ static void test_pretok_nemochonk() {
     CHECK(rebuilt == sample);
 }
 
+static bool grammar_accepts_full(const basalt::program::grammar::RequestGrammar& rg, const std::string& text) {
+    using namespace basalt::program::grammar;
+    if (!rg.grammar) return false;
+    GrammarState st(rg.grammar, rg.triggers);
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (!st.accept(text.substr(i, 1))) return false;
+    }
+    return st.allows_end();
+}
+
+static void test_nemochonk_tool_grammar() {
+    using namespace basalt::program::grammar;
+    auto ad = make_adapter();
+    const ToolForm tf = ad->tool_form();
+    CHECK(tf.json_args == true);
+    CHECK(tf.call_open == "[TOOL_CALLS]");
+    CHECK(tf.fn_mid == "[ARGS]");
+    CHECK(tf.trigger == "[TOOL_CALLS]");
+
+    const ToolForm saved = tool_form();
+    set_tool_form(tf);
+    struct RestoreForm {
+        ToolForm prev;
+        ~RestoreForm() { set_tool_form(prev); }
+    } restore{saved};
+
+    // 1. Single tool with string, integer, and enum args (strict: false & strict: true)
+    for (const char* strict_s : {"false", "true"}) {
+        std::string req = std::string(R"({"kind":"tools","tool_choice":"auto","tools":[)") +
+                          R"({"type":"function","function":{"name":"get_weather","strict":)" + strict_s +
+                          R"(,"parameters":{"type":"object","properties":{"city":{"type":"string"},)" +
+                          R"("unit":{"type":"string","enum":["celsius","fahrenheit"]},"days":{"type":"integer"}},)" +
+                          R"("required":["city"]}}}]})";
+        std::string err;
+        const RequestGrammar rg = grammar_from_request(req, err);
+        CHECK(err.empty());
+        CHECK(rg.grammar != nullptr);
+        CHECK(rg.triggers.words.size() == 1 && rg.triggers.words[0] == "[TOOL_CALLS]");
+        CHECK(grammar_accepts_full(rg, R"([TOOL_CALLS]get_weather[ARGS]{"city":"Berlin","unit":"celsius","days":3})"));
+        CHECK(grammar_accepts_full(rg, R"(Checking weather...[TOOL_CALLS]get_weather[ARGS]{"city":"Munich"})"));
+        CHECK(!grammar_accepts_full(rg, R"([TOOL_CALLS]get_weather[ARGS]<parameter=city>Berlin</parameter>)"));
+        CHECK(!grammar_accepts_full(rg, R"([TOOL_CALLS]get_weather[ARGS]{"city":"Berlin","unit":"kelvin"})"));
+    }
+
+    // 2. Multi-tool + chained calls + nested JSON object/array args
+    {
+        const std::string req = R"({
+            "kind":"tools",
+            "tool_choice":"auto",
+            "tools":[
+                {"type":"function","function":{"name":"get_weather","strict":true,"parameters":{
+                    "type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+                {"type":"function","function":{"name":"query_db","strict":false,"parameters":{
+                    "type":"object",
+                    "properties":{
+                        "table":{"type":"string"},
+                        "filters":{"type":"array","items":{
+                            "type":"object",
+                            "properties":{
+                                "field":{"type":"string"},
+                                "values":{"type":"array","items":{"type":"integer"}}
+                            },
+                            "required":["field","values"]
+                        }},
+                        "meta":{"type":"object","properties":{"dry_run":{"type":"boolean"}},"required":["dry_run"]}
+                    },
+                    "required":["table","filters"]
+                }}}
+            ]
+        })";
+        std::string err;
+        const RequestGrammar rg = grammar_from_request(req, err);
+        CHECK(err.empty());
+        CHECK(rg.grammar != nullptr);
+        CHECK(grammar_accepts_full(
+            rg,
+            R"([TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}[TOOL_CALLS]query_db[ARGS]{"table":"orders","filters":[{"field":"id","values":[1,2,3]}],"meta":{"dry_run":true}})"));
+        CHECK(!grammar_accepts_full(
+            rg, R"([TOOL_CALLS]query_db[ARGS]{"table":"orders","filters":[{"field":"id","values":["bad"]}]})"));
+    }
+
+    // 3. tool_choice: required, none, and named function
+    {
+        const std::string tools_arr =
+            R"([{"type":"function","function":{"name":"alpha","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}},)"
+            R"({"type":"function","function":{"name":"beta","parameters":{"type":"object","properties":{"y":{"type":"string"}},"required":["y"]}}}])";
+        std::string err;
+        const RequestGrammar r_req = grammar_from_request(
+            std::string(R"({"kind":"tools","tool_choice":"required","tools":)") + tools_arr + "}", err);
+        CHECK(err.empty() && r_req.grammar != nullptr && r_req.must_call);
+
+        const RequestGrammar r_none = grammar_from_request(
+            std::string(R"({"kind":"tools","tool_choice":"none","tools":)") + tools_arr + "}", err);
+        CHECK(err.empty() && r_none.grammar == nullptr);
+
+        const RequestGrammar r_named = grammar_from_request(
+            std::string(R"({"kind":"tools","tool_choice":{"type":"function","function":{"name":"beta"}},"tools":)") +
+                tools_arr + "}",
+            err);
+        CHECK(err.empty() && r_named.grammar != nullptr);
+        CHECK(grammar_accepts_full(r_named, R"([TOOL_CALLS]beta[ARGS]{"y":"ok"})"));
+        CHECK(!grammar_accepts_full(r_named, R"([TOOL_CALLS]alpha[ARGS]{"x":1})"));
+    }
+
+    // 4. Combined json_schema + tools (answer_schema | tool calls, non-lazy)
+    {
+        const std::string req = R"({
+            "kind":"json_schema",
+            "schema":{"type":"object","properties":{"answer":{"type":"string"},"score":{"type":"integer"}},"required":["answer","score"]},
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}]
+        })";
+        std::string err;
+        const RequestGrammar rg = grammar_from_request(req, err);
+        CHECK(err.empty() && rg.grammar != nullptr);
+        CHECK(!rg.triggers.lazy());
+        CHECK(grammar_accepts_full(rg, R"({"answer":"ok","score":42})"));
+        CHECK(grammar_accepts_full(rg, R"([TOOL_CALLS]lookup[ARGS]{"q":"test"})"));
+        CHECK(!grammar_accepts_full(rg, "plain prose without json or tool call"));
+    }
+}
+
+static void test_resample_row_contract() {
+    // Uninitialized session must report Status::Error (not Status::NotImplemented).
+    NemoChonkOptions opts;
+    NemoChonkModel model(opts);
+    NemoChonkSession sess(model);
+    float bias[4] = {0.f, 0.f, 0.f, 0.f};
+    int32_t tok = -1;
+    const basalt::model::Result r = sess.resample_row(0, bias, tok);
+    CHECK(!r.ok());
+    CHECK(r.status == basalt::model::Status::Error);
+
+    // Guard::redraw must return Redraw::failed cleanly when the draw callback fails (no abort/exit).
+    using namespace basalt::program::grammar;
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack(R"({"{":0,"}":1,"a":2,"</s>":3})", "[1,1,1,3]", 4, {3}, pv, err));
+    Guard g(pv);
+    CHECK(g.begin(R"({"kind":"json_object"})", nullptr, 0, err));
+    CHECK(g.on());
+    const int32_t bad_tok = 2;  // 'a' is not allowed at start of JSON object
+    CHECK(g.scan(&bad_tok, 1, 0) == 0);
+    int32_t out_tok = -1;
+    const Redraw verdict = g.redraw(
+        {},
+        [](const std::vector<float>&, int32_t&) { return false; },
+        [](std::vector<float>&) { return false; },
+        out_tok);
+    CHECK(verdict == Redraw::failed);
+}
+
+static void test_unified_memory_keep_homes() {
+    // Text-only always keeps single-copy homes.
+    CHECK(resolve_keep_homes(VisionMode::Off, false, false) == true);
+    CHECK(resolve_keep_homes(VisionMode::Off, true, false) == true);
+    CHECK(resolve_keep_homes(VisionMode::Off, true, true) == true);
+    // --vision dynamic on integrated/unified-memory GPU without explicit --resident-budget-gib keeps single copy.
+    CHECK(resolve_keep_homes(VisionMode::Dynamic, true, false) == true);
+    // Explicit --resident-budget-gib override on integrated GPU is preserved.
+    CHECK(resolve_keep_homes(VisionMode::Dynamic, true, true) == false);
+    // Discrete GPUs preserve separate host-RAM/VRAM lending under --vision dynamic.
+    CHECK(resolve_keep_homes(VisionMode::Dynamic, false, false) == false);
+    CHECK(resolve_keep_homes(VisionMode::Dynamic, false, true) == false);
+
+    // Verify plan_homes yields single-copy (main=512, ram=0) when keep_homes=true (ram_cap=0),
+    // versus dual-copy (main=0, ram=512) when keep_homes=false on roomy unified/host RAM.
+    const auto single = basalt::core::policy::plan_homes(512, 512, 0, 512, /*ram_cap=*/0);
+    CHECK(single.main == 512 && single.ram == 0 && single.file == 0);
+    const auto dual = basalt::core::policy::plan_homes(512, 512, 0, 512, /*ram_cap=*/1200);
+    CHECK(dual.main == 0 && dual.ram == 512 && dual.file == 0);
+}
+
 int main(int argc, char** argv) {
     std::string pack_path;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -245,6 +423,9 @@ int main(int argc, char** argv) {
     test_hybrid_pattern();
     test_v8_nongated_expert_layout();
     test_adapter_flags();
+    test_nemochonk_tool_grammar();
+    test_resample_row_contract();
+    test_unified_memory_keep_homes();
     test_pretok_nemochonk();
     test_real_pack_cpu(pack_path);
     std::printf("nemochonk_pack_test: ALL PASSED\n");

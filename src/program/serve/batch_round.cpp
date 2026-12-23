@@ -202,8 +202,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                     return r.ok();
                 },
                 y);
-            if (verdict == basalt::program::grammar::Redraw::failed) return failed(why.empty() ? "the masked draw failed" : why);
-            if (verdict == basalt::program::grammar::Redraw::dead) {
+            if (verdict == basalt::program::grammar::Redraw::failed) {
+                basalt::log::error("basalt serve", "slot %d: %s", b, why.empty() ? "the masked draw failed" : why.c_str());
+                grammar_dead = true;
+                emit_a = miss - 1;
+                a = std::max(0, miss - 1);
+            } else if (verdict == basalt::program::grammar::Redraw::dead) {
                 grammar_dead = true;
                 emit_a = miss - 1;
                 a = std::max(0, miss - 1);
@@ -221,8 +225,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     const int64_t sent0 = sl.produced;
     if (sl.lp_top >= 0 && emit_a >= 0) {   // the kept rows' logprobs, read before the drafts touch the head
         lp_rows.resize((size_t) (emit_a + 1) * basalt::kernels::kLogprobStride);
-        if (const basalt::model::Result r = s.row_logprobs(0, emit_a + 1, out_.data(), sl.lp_top, lp_rows.data()); !r.ok())
-            return failed(r.message);
+        if (const basalt::model::Result r = s.row_logprobs(0, emit_a + 1, out_.data(), sl.lp_top, lp_rows.data()); !r.ok()) {
+            basalt::log::error("basalt serve", "slot %d: %s", b, r.message.c_str());
+            grammar_dead = true;
+            emit_a = -1;
+            a = 0;
+            line.clear();
+        }
     }
     for (int i = 0; i <= emit_a && fin == nullptr; ++i) {
         const int32_t y = out_[(size_t) i];
