@@ -1574,7 +1574,13 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             if (src >= lo && src < lo + kept) continue;
             while (owner_[(size_t) d] >= 0 && hot[(size_t) owner_[(size_t) d]]) ++d;
             const int e = owner_[(size_t) src];
-            if (owner_[(size_t) d] >= 0) res_[base + owner_[(size_t) d]] = -1;
+            if (owner_[(size_t) d] >= 0) {
+                const int32_t evicted = owner_[(size_t) d];
+                res_[base + evicted] = -1;
+                if (recall_.empty()) recall_.resize((size_t) n_layers_);
+                std::vector<int32_t>& r = recall_[(size_t) l];
+                if (std::find(r.begin(), r.end(), evicted) == r.end()) r.push_back(evicted);
+            }
             cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr((int32_t) d)), slot_ptr(src), s_.layers[(size_t) l].blob_bytes, cudaMemcpyDeviceToDevice,
                             copy_stream_);
             owner_[(size_t) d] = e;

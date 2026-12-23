@@ -11,6 +11,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -74,6 +75,9 @@ public:
     core::ExpertTier* tier() const { return tier_.get(); }
     core::ExpertTier* draft_tier() const { return draft_tier_.get(); }
     int moe_tier_index(int block) const;
+    /// Monotonic epoch incremented on every ExpertTier shrink, lend, lend_all, reclaim, or grow.
+    uint64_t tier_epoch() const { return tier_epoch_.load(std::memory_order_acquire); }
+    uint64_t bump_tier_epoch() const { return tier_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1; }
 
     /// TP=2 resident sharded expert pointer tables ([n_expert] device pointers per layer; empty when tp_size == 1).
     const std::vector<const uint8_t*>& tp_trunk_expert_ptrs(int moe_idx) const;
@@ -129,6 +133,7 @@ private:
 
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<core::ExpertTier> draft_tier_;
+    mutable std::atomic<uint64_t> tier_epoch_{0};
 
     // TP=2 sharded 100%-VRAM-resident MXFP4 expert slabs (n_ff_exp / tp_size per rank)
     std::vector<uint8_t*> tp_trunk_slabs_;

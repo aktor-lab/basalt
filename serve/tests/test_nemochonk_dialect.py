@@ -106,6 +106,28 @@ class NemoChonkVisionDialectTest(unittest.TestCase):
         self.assertTrue(tok.ignore_merges)
         self.assertEqual(tok.encode("[IMG]", parse_special=True), [3])
 
+    def test_tekken_v15_pre_source_and_extract_metadata(self):
+        import tempfile
+        from pathlib import Path
+        try:
+            import tokenizer as ST
+        except ImportError:
+            self.skipTest("regex package not installed in this python interpreter")
+        self.assertIn("tekken_v15", ST.PRE_SOURCES)
+        self.assertEqual(ST.PRE_SOURCES["tekken_v15"], "TEKKEN_V15")
+        md = {
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "tekken_v15",
+            "tokenizer.ggml.tokens": ["a", "b", "ab", "[IMG]"],
+            "tokenizer.ggml.merges": ["a b"],
+            "tokenizer.ggml.token_type": [1, 1, 1, 3],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ST.extract_metadata(md, Path(td))
+            self.assertEqual(cfg["pre"], "tekken_v15")
+            self.assertIn("TEKKEN_V15", cfg["pre_pattern_source"])
+            self.assertEqual(cfg["pre_patterns"], ST.PRE_PATTERNS["tekken_v15"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -548,6 +548,10 @@ struct PixtralEncoder::Impl {
                 return false;
             }
             const uint64_t need_bytes = expected_elems * sizeof(__nv_bfloat16);
+            if ((vr.offset % sizeof(__nv_bfloat16)) != 0) {
+                err = "Pixtral tensor '" + name + "' offset is not 2-byte BF16 aligned";
+                return false;
+            }
             if (vr.bytes != need_bytes || vr.offset > pack.vision_range.bytes ||
                 vr.bytes > pack.vision_range.bytes - vr.offset) {
                 err = "Pixtral tensor '" + name + "' size/bounds mismatch";
@@ -700,6 +704,10 @@ bool PixtralEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl
         err = "Pixtral encoder not initialized";
         return false;
     }
+    if (pl.mw <= 0 || pl.mh <= 0 || pl.gx != pl.mw * kVisionSpatialMerge || pl.gy != pl.mh * kVisionSpatialMerge) {
+        err = "invalid VisionPlan grid dimensions";
+        return false;
+    }
     const int n = pl.n_patches();
     const int ng = pl.n_merged();
     const int ntok = pl.n_tokens();
@@ -720,6 +728,7 @@ bool PixtralEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl
 
     if (basalt::core::device_copy(s.d_rows_f32, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice) !=
         cudaSuccess) {
+        cudaGetLastError();
         err = "H2D copy failed for patch rows";
         return false;
     }
@@ -781,6 +790,7 @@ bool PixtralEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl
                                                                                            static_cast<size_t>(n) * E);
     }
     if (!ok) {
+        cudaGetLastError();
         err = "Pixtral transformer GEMM failed";
         return false;
     }
@@ -797,6 +807,7 @@ bool PixtralEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl
         s.a_mid, static_cast<size_t>(ng) * s.proj);
     ok &= s.gemm_w_bf16(s.a_mid, s.proj, s.adapter_w_out, s.proj, s.a_out, s.proj, ng, s.proj, s.proj);
     if (!ok) {
+        cudaGetLastError();
         err = "Pixtral projector GEMM failed";
         return false;
     }
@@ -814,6 +825,7 @@ bool PixtralEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl
     const cudaError_t ce =
         basalt::core::device_copy(out.data(), d_result, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
     if (ce != cudaSuccess) {
+        cudaGetLastError();
         err = std::string("Pixtral encode D2H failed: ") + cudaGetErrorString(ce);
         return false;
     }

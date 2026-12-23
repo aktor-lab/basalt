@@ -197,29 +197,57 @@ model::Result NemoChonkSession::encode_image(const uint8_t* data, size_t bytes, 
         if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
         return free_b >= tier->free_floor();
     };
+    const auto free_bytes_now = [&]() -> size_t {
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
+        return free_b;
+    };
     const auto make_room = [&](int step, size_t need_bytes) -> bool {
         if (!tier) return false;
-        cudaStreamSynchronize(fwd_->stream());
+        // Synchronize all device work (including sibling --parallel sessions) before mutating shared ExpertTier.
+        cudaDeviceSynchronize();
         if (step == 0) {
             tier->shrink();
             vis_shrunk_ = true;
+            const uint64_t ep = model_.bump_tier_epoch();
+            basalt::log::info("nemochonk", "vision make_room step=0 (shrink) tier_epoch=%llu",
+                              static_cast<unsigned long long>(ep));
             return true;
         }
         if (step == 1) {
-            if (!tier->partial_lend() || !tier->lend(need_bytes)) tier->lend_all();
+            const bool partial = tier->partial_lend() && tier->lend(need_bytes);
+            if (!partial) tier->lend_all();
             vis_shrunk_ = true;
             vis_lent_ = true;
+            const uint64_t ep = model_.bump_tier_epoch();
+            basalt::log::info("nemochonk", "vision make_room step=1 (%s, need=%llu MiB) tier_epoch=%llu",
+                              partial ? "lend" : "lend_all",
+                              static_cast<unsigned long long>(need_bytes >> 20),
+                              static_cast<unsigned long long>(ep));
             return true;
         }
         return false;
     };
 
     if (!vis_) {
+        const size_t weight_b = static_cast<size_t>(model_.pack().vision_range.bytes);
+        const size_t floor_b = tier ? static_cast<size_t>(tier->free_floor()) : 0u;
+        const size_t need_init = weight_b + floor_b;
+        // Pre-check free VRAM before streaming 3.11 GiB from disk to avoid redundant disk reads on above_floor() miss.
+        if (tier) {
+            const size_t est_work = static_cast<size_t>(512ull << 20);
+            if (free_bytes_now() < need_init) {
+                make_room(0, weight_b + est_work);
+            }
+            if (free_bytes_now() < need_init) {
+                make_room(1, weight_b + est_work);
+            }
+        }
         auto enc = std::make_unique<PixtralEncoder>();
         bool loaded = enc->init(model_.pack(), model_.read_fd(), fwd_->cublas(), err) && above_floor();
-        for (int step = 0; !loaded && step < 2; ++step) {
+        for (int step = vis_lent_ ? 2 : (vis_shrunk_ ? 1 : 0); !loaded && step < 2; ++step) {
             enc->release();
-            if (!make_room(step, static_cast<size_t>(model_.pack().vision_range.bytes) + (512ull << 20))) break;
+            if (!make_room(step, weight_b + (512ull << 20))) break;
             err.clear();
             loaded = enc->init(model_.pack(), model_.read_fd(), fwd_->cublas(), err) && above_floor();
         }
@@ -233,7 +261,7 @@ model::Result NemoChonkSession::encode_image(const uint8_t* data, size_t bytes, 
     }
 
     bool reserved = vis_->reserve(plan, err) && above_floor();
-    for (int step = vis_shrunk_ ? 1 : 0; !reserved && step < 2; ++step) {
+    for (int step = vis_lent_ ? 2 : (vis_shrunk_ ? 1 : 0); !reserved && step < 2; ++step) {
         if (!make_room(step, vis_->work_bytes(plan))) break;
         err.clear();
         reserved = vis_->reserve(plan, err) && above_floor();
@@ -247,10 +275,14 @@ model::Result NemoChonkSession::encode_image(const uint8_t* data, size_t bytes, 
     std::vector<float> patches;
     image_patches(img, plan, patches);
     const DevTensor* emb = model_.tensor("token_embd.weight");
-    if (!emb || !emb->ptr) {
+    if (!emb || !emb->ptr || emb->type != 30 || emb->shape.size() < 2 ||
+        emb->shape[0] != static_cast<uint64_t>(model_.geo().n_embd) ||
+        emb->shape[1] <= static_cast<uint64_t>(kVisionImageEndTokenId)) {
         images_done();
-        return {model::Status::Error, "nemochonk: missing token_embd.weight"};
+        return {model::Status::Error, "nemochonk: invalid or missing BF16 token_embd.weight"};
     }
+    // Synchronize the session's non-blocking stream before borrowing fwd_->cublas() on stream 0.
+    cudaStreamSynchronize(fwd_->stream());
     if (!vis_->encode(patches, plan, static_cast<const __nv_bfloat16*>(emb->ptr), rows, err)) {
         images_done();
         return {model::Status::Error, "nemochonk: " + err};
@@ -267,15 +299,22 @@ model::Result NemoChonkSession::encode_image(const uint8_t* data, size_t bytes, 
 void NemoChonkSession::images_done() {
     if (!vis_ && !vis_shrunk_) return;
     const core::OnDevice on(model_.device());
-    if (fwd_) cudaStreamSynchronize(fwd_->stream());
+    cudaDeviceSynchronize();
     vis_.reset();
     if (vis_shrunk_) {
         std::string e;
         if (core::ExpertTier* tier = model_.tier()) {
-            if (vis_lent_ && !tier->reclaim(e)) {
-                basalt::log::warn("basalt nemochonk", "VRAM expert tier stays closed after images: %s", e.c_str());
+            bool reclaimed = true;
+            if (vis_lent_) {
+                reclaimed = tier->reclaim(e, /*restore=*/true);
+                if (!reclaimed) {
+                    basalt::log::warn("basalt nemochonk", "VRAM expert tier stays closed after images: %s", e.c_str());
+                }
             }
             tier->grow();
+            const uint64_t ep = model_.bump_tier_epoch();
+            basalt::log::info("nemochonk", "vision images_done restored=%d (lent=%d) tier_epoch=%llu",
+                              reclaimed ? 1 : 0, vis_lent_ ? 1 : 0, static_cast<unsigned long long>(ep));
         }
         vis_shrunk_ = false;
         vis_lent_ = false;

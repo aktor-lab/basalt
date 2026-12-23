@@ -149,6 +149,11 @@ static void test_adapter_flags() {
     CHECK(nm->config().mtp_depth == 3);
     CHECK(nm->config().vision_mode == VisionMode::Off);
     CHECK(nm->config().prefix_cache == true);
+    CHECK(nm->tier_epoch() == 0);
+    CHECK(nm->bump_tier_epoch() == 1);
+    CHECK(nm->tier_epoch() == 1);
+    CHECK(nm->bump_tier_epoch() == 2);
+    CHECK(nm->tier_epoch() == 2);
 }
 
 static void test_real_pack_cpu() {

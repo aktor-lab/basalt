@@ -51,6 +51,9 @@ public:
     void reset_on(NemoChonkForward* target);
     void sync_gdp_slot0(NemoChonkForward* target) const;
 
+    /// Rebuild cached GPU expert pointer tables and invalidate trunk CUDA Graphs if model_.tier_epoch() changed.
+    model::Result sync_expert_tables();
+
     /// Run 40-block trunk over one or more sessions' slices as a single batched weight pass.
     model::Result run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits,
                                   bool screen_greedy = false);
@@ -247,6 +250,7 @@ private:
     std::vector<const uint8_t**> d_trunk_expert_tables_;
     const uint8_t** d_mtp_expert_table_ = nullptr;
     bool all_trunk_vram_resident_ = false;
+    uint64_t observed_tier_epoch_ = 0;
     std::unordered_map<uint64_t, cudaGraphExec_t> trunk_graphs_;
     std::unordered_map<uint64_t, int> trunk_graph_seen_;
     std::unordered_map<uint64_t, cudaGraphExec_t> draft_graphs_;

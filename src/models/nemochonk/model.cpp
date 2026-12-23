@@ -138,7 +138,9 @@ bool NemoChonkModel::open_tiers(const model::LoadRequest& req, core::LoadPlan& r
     spec.claims_per_row = kClaimsPerRow;
     spec.victim_half_life = kVictimHalfLife;
     spec.admit_margin = kAdmitMargin;
-    spec.keep_homes = true;
+    // Keep text-only (--vision off) placement unchanged; under --vision dynamic, allow segmented copy lending
+    // so tight-VRAM GPUs can lend base expert slots during image encoding and restore them in images_done().
+    spec.keep_homes = (cfg_.vision_mode == VisionMode::Off);
     spec.lend_segment = kExpertLendSeg;
 
     tier_ = std::make_unique<core::ExpertTier>(std::move(spec));

@@ -106,7 +106,10 @@ const uint8_t** build_all_vram_table(core::ExpertTier* tier, int layer, int n_ex
         ptrs[static_cast<size_t>(e)] = src.dev;
     }
     const uint8_t** d_tab = nullptr;
-    if (cudaMalloc(&d_tab, static_cast<size_t>(n_expert) * sizeof(const uint8_t*)) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&d_tab, static_cast<size_t>(n_expert) * sizeof(const uint8_t*)) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
     cudaMemcpyAsync(d_tab, ptrs.data(), static_cast<size_t>(n_expert) * sizeof(const uint8_t*),
                     cudaMemcpyHostToDevice, stream);
     return d_tab;
@@ -670,7 +673,53 @@ model::Result NemoChonkForward::init(int64_t max_context) {
 
     reset();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("init sync");
+    observed_tier_epoch_ = model_.tier_epoch();
     initialized_ = true;
+    return {};
+}
+
+model::Result NemoChonkForward::sync_expert_tables() {
+    const uint64_t cur_epoch = model_.tier_epoch();
+    if (observed_tier_epoch_ == cur_epoch) return {};
+    if (model_.tp_size() > 1) {
+        observed_tier_epoch_ = cur_epoch;
+        return {};
+    }
+
+    if (stream_) cudaStreamSynchronize(stream_);
+    for (auto& kv : trunk_graphs_) {
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    }
+    trunk_graphs_.clear();
+    trunk_graph_seen_.clear();
+
+    for (const uint8_t**& p : d_trunk_expert_tables_) {
+        if (p) {
+            cudaFree(p);
+            p = nullptr;
+        }
+    }
+
+    const Geometry& g = model_.geo();
+    const int n_moe = static_cast<int>(d_trunk_expert_tables_.size());
+    int n_resident_layers = 0;
+    all_trunk_vram_resident_ = (n_moe > 0 && model_.tier() != nullptr);
+    if (model_.tier()) {
+        for (int m = 0; m < n_moe; ++m) {
+            d_trunk_expert_tables_[static_cast<size_t>(m)] =
+                build_all_vram_table(model_.tier(), m, g.n_expert, stream_);
+            if (d_trunk_expert_tables_[static_cast<size_t>(m)] != nullptr) {
+                ++n_resident_layers;
+            } else {
+                all_trunk_vram_resident_ = false;
+            }
+        }
+    }
+    if (stream_) cudaStreamSynchronize(stream_);
+    observed_tier_epoch_ = cur_epoch;
+    basalt::log::info("nemochonk",
+                      "rebuilt expert tables for tier_epoch=%llu (%d/%d layers VRAM-resident, trunk graphs invalidated)",
+                      static_cast<unsigned long long>(cur_epoch), n_resident_layers, n_moe);
     return {};
 }
 
@@ -1869,6 +1918,7 @@ model::Result NemoChonkForward::run_trunk_embeddings(const float* rows, int n_ro
     if (n_rows <= 0) return {};
     if (!rows || pos < 0) return {model::Status::Error, "nemochonk: invalid image embedding prefill request"};
     if (pos + n_rows > max_context_) return {model::Status::Refused, "nemochonk: context limit exceeded"};
+    if (auto r = sync_expert_tables(); !r.ok()) return r;
 
     if (pos == 0) {
         reset_on(this);
@@ -2341,6 +2391,12 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
                                                 bool screen_greedy) {
     if (!initialized_) return {model::Status::Error, "nemochonk: forward not initialized"};
     if (slices.empty()) return {};
+    if (auto r = sync_expert_tables(); !r.ok()) return r;
+    for (const BatchSlice& sl : slices) {
+        if (sl.owner && sl.owner != this) {
+            if (auto r = sl.owner->sync_expert_tables(); !r.ok()) return r;
+        }
+    }
 
     const bool tp_on_batch = (tp_ != nullptr && tp_->enabled());
     const bool want_pad = (!tp_on_batch && compute_logits && all_trunk_vram_resident_ &&
