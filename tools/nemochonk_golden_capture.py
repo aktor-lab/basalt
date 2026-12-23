@@ -33,9 +33,10 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-DEFAULT_REF_VLLM = pathlib.Path("/home/lasse/Work/runs/nemochonk-95b-20261217/ref-vllm")
-DEFAULT_CHECKPOINT = pathlib.Path("/data/models/NemoChonk-Nano-95B-A7B-Preview")
-DEFAULT_OUT = pathlib.Path("/home/lasse/Work/runs/nemochonk-95b-20261217/golden")
+def _env_path(name: str) -> pathlib.Path | None:
+    val = os.environ.get(name, "").strip()
+    return pathlib.Path(val) if val else None
+
 
 E2M1_LUT = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -1155,9 +1156,24 @@ def generate_tier_b(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Capture NemoChonk-Nano-95B CPU golden oracles (Tier A & B).")
-    ap.add_argument("--ref-vllm", type=pathlib.Path, default=DEFAULT_REF_VLLM)
-    ap.add_argument("--checkpoint", type=pathlib.Path, default=DEFAULT_CHECKPOINT)
-    ap.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    ap.add_argument(
+        "--ref-vllm",
+        type=pathlib.Path,
+        default=_env_path("BASALT_NEMOCHONK_REF_VLLM"),
+        help="Path to ref-vllm checkout (or set BASALT_NEMOCHONK_REF_VLLM)",
+    )
+    ap.add_argument(
+        "--checkpoint",
+        type=pathlib.Path,
+        default=_env_path("BASALT_NEMOCHONK_CHECKPOINT"),
+        help="Path to NemoChonk safetensors checkpoint (or set BASALT_NEMOCHONK_CHECKPOINT; required for tier b)",
+    )
+    ap.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=_env_path("BASALT_NEMOCHONK_GOLDEN_DIR"),
+        help="Output directory for golden fixtures (or set BASALT_NEMOCHONK_GOLDEN_DIR)",
+    )
     ap.add_argument("--tier", choices=("a", "b", "both"), default="both")
     ap.add_argument(
         "--prompt",
@@ -1165,6 +1181,13 @@ def main() -> int:
     )
     ap.add_argument("--max-tokens", type=int, default=16)
     args = ap.parse_args()
+
+    if args.ref_vllm is None:
+        ap.error("--ref-vllm is required (or set BASALT_NEMOCHONK_REF_VLLM)")
+    if args.out is None:
+        ap.error("--out is required (or set BASALT_NEMOCHONK_GOLDEN_DIR)")
+    if args.tier in ("b", "both") and args.checkpoint is None:
+        ap.error("--checkpoint is required for tier b (or set BASALT_NEMOCHONK_CHECKPOINT)")
 
     ref_mxfp4, layer_pattern = load_ref_helpers(args.ref_vllm)
     args.out.mkdir(parents=True, exist_ok=True)

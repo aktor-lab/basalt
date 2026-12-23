@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/nemochonk/adapter.hpp"
 #include "models/nemochonk/meta.hpp"
 #include "models/nemochonk/model.hpp"
@@ -13,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -156,10 +158,12 @@ static void test_adapter_flags() {
     CHECK(nm->tier_epoch() == 2);
 }
 
-static void test_real_pack_cpu() {
-    const std::string pack_path = "/data/models/NemoChonk-Nano-95B-A7B-Preview.basalt";
-    if (!std::filesystem::exists(pack_path)) {
-        std::printf("nemochonk_pack_test: skipping real-pack check (%s not present)\n", pack_path.c_str());
+static void test_real_pack_cpu(const std::string& cli_pack_path) {
+    const std::string pack_path =
+        !cli_pack_path.empty() ? cli_pack_path : basalt::platform::get_env("BASALT_NEMOCHONK_PACK");
+    if (pack_path.empty() || !std::filesystem::exists(pack_path)) {
+        std::printf("nemochonk_pack_test: skipping real-pack check "
+                    "(pass --pack <path> or set BASALT_NEMOCHONK_PACK)\n");
         return;
     }
     Pack pack;
@@ -233,12 +237,16 @@ static void test_pretok_nemochonk() {
     CHECK(rebuilt == sample);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    std::string pack_path;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--pack") == 0) pack_path = argv[++i];
+    }
     test_hybrid_pattern();
     test_v8_nongated_expert_layout();
     test_adapter_flags();
     test_pretok_nemochonk();
-    test_real_pack_cpu();
+    test_real_pack_cpu(pack_path);
     std::printf("nemochonk_pack_test: ALL PASSED\n");
     return 0;
 }

@@ -3,6 +3,7 @@
 #include "basalt/core/tp_comm.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/nemochonk/adapter.hpp"
 #include "models/nemochonk/options.hpp"
 
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <string>
@@ -22,10 +24,22 @@ using namespace basalt::models::nemochonk;
 
 namespace {
 
-const std::string kPackPath = "/data/models/NemoChonk-Nano-95B-A7B-Preview.basalt";
-const std::string kTierBDir = "/home/lasse/Work/runs/nemochonk-95b-20261217/golden/tier_b";
 const std::vector<int32_t> kPromptTokens = {1, 3, 19089, 1263, 19553, 2663, 1376, 9953, 131187, 10329, 1046, 4};
 const std::vector<int32_t> kExpectedMtp = {1073, 2731, 14852};
+
+std::string resolve_tier_b_dir(const std::string& raw) {
+    if (raw.empty()) return {};
+    namespace fs = std::filesystem;
+    const fs::path base(raw);
+    const fs::path candidates[] = {base, base / "tier_b"};
+    for (const fs::path& cand : candidates) {
+        if (fs::is_regular_file(cand / "last_top64_ids.bin") &&
+            fs::is_regular_file(cand / "last_top64_logits.bin")) {
+            return cand.string();
+        }
+    }
+    return {};
+}
 
 template <typename T>
 std::vector<T> load_bin(const std::string& path) {
@@ -85,8 +99,8 @@ int main(int argc, char** argv) {
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29501";
     std::string tp_backend = "auto";
-    std::string pack_path = kPackPath;
-    std::string tier_b_dir = kTierBDir;
+    std::string pack_path;
+    std::string golden_raw;
     std::string trunk_overlay_path;
     std::string save_logits_path;
     std::string ref_logits_path;
@@ -99,7 +113,7 @@ int main(int argc, char** argv) {
         } else if (a == "--pack" && i + 1 < argc) {
             pack_path = argv[++i];
         } else if (a == "--golden" && i + 1 < argc) {
-            tier_b_dir = argv[++i];
+            golden_raw = argv[++i];
         } else if (a == "--diag-vram" && i + 1 < argc) {
             diag_vram = std::atoi(argv[++i]);
         } else if (a == "--vram-reserve-mib" && i + 1 < argc) {
@@ -137,6 +151,15 @@ int main(int argc, char** argv) {
         } else if (a == "--tp-backend" && i + 1 < argc) {
             tp_backend = argv[++i];
         }
+    }
+
+    if (pack_path.empty()) pack_path = basalt::platform::get_env("BASALT_NEMOCHONK_PACK");
+    if (golden_raw.empty()) golden_raw = basalt::platform::get_env("BASALT_NEMOCHONK_GOLDEN_DIR");
+    const std::string tier_b_dir = resolve_tier_b_dir(golden_raw);
+    if (pack_path.empty() || !std::filesystem::is_regular_file(pack_path) || tier_b_dir.empty()) {
+        std::printf("SKIP: NemoChonk pack or Tier B golden fixtures not found "
+                    "(pass --pack/--golden or set BASALT_NEMOCHONK_PACK and BASALT_NEMOCHONK_GOLDEN_DIR)\n");
+        return 77;
     }
 
     std::shared_ptr<core::TpComm> tp_comm;

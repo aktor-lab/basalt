@@ -1,5 +1,6 @@
 // src/models/nemochonk/gpu_parity_test.cpp - Live GPU unit parity tests against all 5 Tier A FP64/FP32 oracles.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/nemochonk/kernels/dsa_sparse_mqa.hpp"
 #include "models/nemochonk/kernels/exl3_linear.hpp"
 #include "models/nemochonk/kernels/exl3_lmhead_screen.hpp"
@@ -32,7 +33,18 @@ using namespace basalt::models::nemochonk;
 
 namespace {
 
-std::string g_tier_a_dir = "/home/lasse/Work/runs/nemochonk-95b-20261217/golden/tier_a";
+std::string g_tier_a_dir;
+
+std::string resolve_tier_a_dir(const std::string& raw) {
+    if (raw.empty()) return {};
+    namespace fs = std::filesystem;
+    const fs::path base(raw);
+    const fs::path candidates[] = {base, base / "tier_a"};
+    for (const fs::path& cand : candidates) {
+        if (fs::is_regular_file(cand / "wide_residual" / "streams.bin")) return cand.string();
+    }
+    return {};
+}
 
 template <typename T>
 std::vector<T> load_bin(const std::string& rel) {
@@ -2571,15 +2583,27 @@ bool test_item140_nonweight_fusions() {
 
 int main(int argc, char** argv) {
     bool self_contained = false;
+    std::string golden_raw;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--golden") == 0 && i + 1 < argc) g_tier_a_dir = argv[++i];
+        if (std::strcmp(argv[i], "--golden") == 0 && i + 1 < argc) golden_raw = argv[++i];
         else if (std::strcmp(argv[i], "--self-contained") == 0) self_contained = true;
     }
+    if (!self_contained) {
+        if (golden_raw.empty()) golden_raw = basalt::platform::get_env("BASALT_NEMOCHONK_GOLDEN_DIR");
+        g_tier_a_dir = resolve_tier_a_dir(golden_raw);
+        if (g_tier_a_dir.empty()) {
+            std::printf("SKIP: Tier A golden fixtures not found "
+                        "(pass --golden <dir>, set BASALT_NEMOCHONK_GOLDEN_DIR, or pass --self-contained)\n");
+            return 77;
+        }
+    }
+    int devices = 0;
     int dev = 0;
     cudaDeviceProp prop{};
-    if (cudaSetDevice(dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
-        std::fprintf(stderr, "FATAL: no CUDA device available\n");
-        return 1;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
+        cudaSetDevice(dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        std::printf("SKIP: no CUDA device available\n");
+        return 77;
     }
     std::printf("Running NemoChonk GPU parity on %s (sm_%d%d)%s\n",
                 prop.name, prop.major, prop.minor, self_contained ? " [self-contained]" : "");

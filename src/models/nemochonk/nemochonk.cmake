@@ -113,7 +113,9 @@ if(BUILD_TESTING)
     target_include_directories(nemochonk_gpu_parity_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
     )
-    target_link_libraries(nemochonk_gpu_parity_test PRIVATE nemochonk_kernels kernels_cpu ${_gpu_runtime_target} CUDA::cublas)
+    target_link_libraries(nemochonk_gpu_parity_test PRIVATE nemochonk_kernels kernels_cpu platform ${_gpu_runtime_target} CUDA::cublas)
+    basalt_gpu_test(NAME nemochonk_gpu_parity_test COMMAND nemochonk_gpu_parity_test)
+    set_tests_properties(nemochonk_gpu_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     add_executable(nemochonk_e2e_parity_test
         src/models/nemochonk/e2e_parity_test.cpp
@@ -122,6 +124,8 @@ if(BUILD_TESTING)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
     )
     target_link_libraries(nemochonk_e2e_parity_test PRIVATE model_nemochonk model_file platform)
+    basalt_gpu_test(NAME nemochonk_e2e_parity_test COMMAND nemochonk_e2e_parity_test)
+    set_tests_properties(nemochonk_e2e_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     add_executable(nemochonk_vision_plan_test
         src/models/nemochonk/vision/plan_test.cpp

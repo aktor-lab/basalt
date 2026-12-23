@@ -393,11 +393,19 @@ def quantize_all(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build calibrated EXL3 .ncto trunk/head overlays for NemoChonk-Nano-95B")
-    ap.add_argument("--checkpoint", default="/data/models/NemoChonk-Nano-95B-A7B-Preview")
+    ap.add_argument(
+        "--checkpoint",
+        default=os.environ.get("BASALT_NEMOCHONK_CHECKPOINT", "").strip() or None,
+        help="Path to NemoChonk safetensors checkpoint (or set BASALT_NEMOCHONK_CHECKPOINT)",
+    )
     ap.add_argument("--hessians", required=True, help="Directory with manifest.json and FP32 H binaries")
     ap.add_argument("--out-dir", required=True, help="Output directory for .ncto overlay files")
     ap.add_argument("--cache-dir", required=True, help="Per-tensor quantization cache directory")
-    ap.add_argument("--exl3-dir", default="/scratch/muse15-exl3/exllamav3")
+    ap.add_argument(
+        "--exl3-dir",
+        default=os.environ.get("BASALT_EXL3_DIR", "").strip() or None,
+        help="Path to ExLlamaV3 checkout (or set BASALT_EXL3_DIR)",
+    )
     ap.add_argument("--trunk-bpw", type=float, default=4.0)
     ap.add_argument("--head-bpws", type=float, nargs="*", default=[6.0, 4.0])
     ap.add_argument("--device", type=int, default=0)
@@ -408,6 +416,10 @@ def main() -> None:
     ap.add_argument("--verify-first", action="store_true", default=True)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
+    if not args.checkpoint:
+        ap.error("--checkpoint is required (or set BASALT_NEMOCHONK_CHECKPOINT)")
+    if not args.exl3_dir:
+        ap.error("--exl3-dir is required (or set BASALT_EXL3_DIR)")
     quantize_all(args)
 
 
