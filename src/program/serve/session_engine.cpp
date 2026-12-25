@@ -3,6 +3,7 @@
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
+#include "image_blocks.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -24,7 +25,6 @@
 #include <atomic>
 #include <cerrno>
 #include <iterator>
-#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -32,17 +32,7 @@ namespace basalt::program::serve {
 
 namespace {
 
-constexpr int32_t kEmbeddingsMagic = 0x31455653;
-
 class SessionRuntime;
-
-/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
-struct Block {
-    int64_t at = 0;
-    std::vector<float> rows;
-    int n_rows = 0;
-    basalt::model::ImageGrid grid;
-};
 
 class SessionRuntime final : public Runtime {
 public:
@@ -1131,7 +1121,7 @@ private:
     }
 
     SessionRuntime& rt_;
-    std::vector<Block> blocks_;
+    std::vector<ImageBlock> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
@@ -1344,48 +1334,14 @@ Flow SessionRequest::admit_room() {
     return Flow::next;
 }
 
-// Each run of pad tokens takes the next picture's rows from the request's embeddings file.
 Flow SessionRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
     if (!geni) return Flow::proceed;
-    std::string bad;
-    if (n <= 0) bad = "empty prompt";
-    std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
-    if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
-    const int64_t vpad = runtime_.o.video_pad_id;
-    const int64_t expected_embd = rt_.desc().n_embd;
-    const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
-    for (int64_t i = 0; bad.empty() && i < n;) {
-        if (!is_pad(ids[(size_t) i])) { ++i; continue; }
-        int32_t hdr[5];
-        if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
-            (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) {
-            bad = "bad embeddings file";
-            break;
-        }
-        // a run is one record's rows: a picture, or one two-frame group of a video (groups sit between their times)
-        int64_t run = 0;
-        while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
-        if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
-        if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
-            bad = "bad embeddings file";
-            break;
-        }
-        Block b;
-        b.at = i;
-        b.n_rows = hdr[1];
-        if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
-        b.rows.resize((size_t) hdr[1] * (size_t) hdr[4]);
-        if (std::fread(b.rows.data(), sizeof(float), b.rows.size(), ef) != b.rows.size()) { bad = "short embeddings file"; break; }
-        const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
-        uint64_t h = fnv1a(grid, sizeof grid);
-        h = fnv1a(b.rows.data(), b.rows.size() * sizeof(float), h);
-        runtime_.req_imgs.push_back({i, h});
-        blocks_.push_back(std::move(b));
-        i += run;
-    }
-    if (ef != nullptr) std::fclose(ef);
-    if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
+    std::FILE* ef = basalt::platform::open_file_utf8(emb_path, "rb");
+    const std::string bad = ef ? read_image_blocks(ef, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id,
+                                                   rt_.desc().n_embd, blocks_, runtime_.req_imgs)
+                               : "cannot open " + emb_path;
+    if (ef) std::fclose(ef);
     if (!bad.empty()) {
         std::printf("ERR %s\n", bad.c_str());
         std::fflush(stdout);
@@ -1456,7 +1412,7 @@ Flow SessionRequest::read_to(int64_t to) {
         after_image = image;
         basalt::model::Result r;
         if (image) {
-            const Block& b = blocks_[next_block_++];
+            const ImageBlock& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {

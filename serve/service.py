@@ -1437,14 +1437,14 @@ class Service:
                 self.images_waiting -= held
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
-        """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
+        """Expand markers in place. The engine reads each image's row count even when two pad runs touch."""
         pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
         start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
         literal = self.tok.encode(self.dialect.image_pad, parse_special=False)
         out, k = [], 0
         for j, t in enumerate(ids):
             if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
-                if k == len(counts):                    # more markers than images
+                if k == len(counts) or counts[k] < 1:
                     _refuse_images("the prompt and its images do not match")
                 out += [pad] * counts[k]
                 k += 1

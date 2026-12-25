@@ -105,12 +105,13 @@ class NemoChonkVisionDialectTest(unittest.TestCase):
         self.assertEqual(tok.pre, "tekken_v15")
         self.assertTrue(tok.ignore_merges)
         self.assertEqual(tok.encode("[IMG]", parse_special=True), [3])
+        self.assertEqual(tok.encode("a[IMG][IMG][IMG]b", parse_special=True), [0, 3, 3, 3, 1])
 
     def test_tekken_v15_pre_source_and_extract_metadata(self):
         import tempfile
         from pathlib import Path
         try:
-            import tokenizer as ST
+            from tools import tokenizer as ST
         except ImportError:
             self.skipTest("regex package not installed in this python interpreter")
         self.assertIn("tekken_v15", ST.PRE_SOURCES)

@@ -20,6 +20,7 @@ from serve.frontend import ChatTemplate, anthropic_to_messages, images_of, mark_
 from serve.handler import serve
 from serve.models import deepseek41_encoding as enc
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
+from serve.models.nemochonk import IMG, TOOL_RES, TOOL_RES_END, NemoChonk
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -58,7 +59,21 @@ class Deepseek:
     service_args = {"dialect": DeepSeek41()}
 
 
-DIALECTS = [Qwen, Deepseek]
+class TekkenTokenizer(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + [IMG, TOOL_RES, TOOL_RES_END, "[INST]", "[/INST]", "</s>"]
+
+
+class Tekken:
+    name = "nemochonk"
+    tok = TekkenTokenizer()
+    pad = IMG
+    quoted = pad + pad
+    result_open, result_close = TOOL_RES, TOOL_RES_END
+    template = NemoChonk().template()
+    service_args = {"dialect": NemoChonk()}
+
+
+DIALECTS = [Qwen, Deepseek, Tekken]
 
 
 class RecordingVision(Vision):
@@ -208,8 +223,42 @@ class Placement(Base):
                 status, raw = post(path, build({"a": [image(A), image(B)]}))
                 self.assertEqual(status, 200, raw)
                 self.assertEqual(vision.got, [PNG + b"A", PNG + b"B"])
-                self.assertInOrder(self.view(dialect, engine.requests[-1][0]), dialect.result_open, "[2]", "[3]",
-                                   dialect.result_close)
+                runs = ["[5]"] if dialect is Tekken else ["[2]", "[3]"]
+                self.assertInOrder(self.view(dialect, engine.requests[-1][0]), dialect.result_open, *runs, dialect.result_close)
+
+    def test_adjacent_images_keep_the_template_tokens_across_turns(self):
+        for dialect, gap in ((Tekken, ""), (Deepseek, "\n\n")):
+            post, engine, vision = self.serve(dialect)
+            for sources, rows in (((A, A), (2, 2)), ((A, B), (2, 3)), ((B, B, B), (3, 3, 3)), ((A, B, C), (2, 3, 5))):
+                with self.subTest(dialect=dialect.name, rows=rows):
+                    parts = [text("BEFORE"), *(image(s) for s in sources), text("AFTER"), image(C)]
+                    messages = [{"role": "user", "content": [openai_part(p) for p in parts]}]
+                    body = {"model": MODEL, "max_tokens": 2, "messages": messages}
+                    status, raw = post("/v1/chat/completions", body)
+                    self.assertEqual(status, 200, raw)
+                    first = engine.requests[-1][0]
+                    expected = gap.join(["BEFORE", *(dialect.pad * n for n in rows), "AFTER", dialect.pad * 5])
+                    self.assertIn(expected, dialect.tok.decode(first))
+                    messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+                    status, raw = post("/v1/chat/completions", body)
+                    self.assertEqual(status, 200, raw)
+                    longer = engine.requests[-1][0]
+                    pad, = dialect.tok.encode(dialect.pad, parse_special=True)
+                    end = len(first) - first[::-1].index(pad)
+                    self.assertEqual(longer[:end], first[:end])
+                    self.assertEqual(longer.count(pad), sum(rows) + 5)
+                    self.assertEqual([ROWS[data] for data in vision.got], [*rows, 5] * 2)
+                    vision.got.clear()
+
+    def test_pad_runs_without_start_tokens_need_one_count_per_marker(self):
+        for dialect in (Tekken, Deepseek):
+            svc = Service(MockEngine(dialect.tok, "ok"), dialect.tok, dialect.template, **dialect.service_args)
+            pad, = dialect.tok.encode(dialect.pad, parse_special=True)
+            expanded = svc._expand_images([1, pad, pad, 2, pad, 3], [2, 3, 5])
+            self.assertEqual(expanded, [1] + [pad] * 5 + [2] + [pad] * 5 + [3])
+            for counts in ([2], [2, 3, 5], [2, 0], [-1, 3]):
+                with self.subTest(dialect=dialect.name, counts=counts), self.assertRaisesRegex(ValueError, "do not match"):
+                    svc._expand_images([1, pad, pad, 2], counts)
 
     def test_results_sent_out_of_call_order(self):
         # OpenAI, Responses and Anthropic restore the call order, and the pictures go to the markers in prompt order.
