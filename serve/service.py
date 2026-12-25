@@ -1329,10 +1329,21 @@ class Service:
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
         except BaseException:
-            if self.embeddings.path:
-                Path(self.embeddings.path).unlink(missing_ok=True)
-                self.embeddings.path = None
+            self.discard_embeddings()
             raise
+
+    def _take_embeddings(self):
+        """Transfer this request's file to the generator, which unlinks it on exit."""
+        path = getattr(self.embeddings, "path", None)
+        self.embeddings.path = None
+        return path
+
+    def discard_embeddings(self) -> None:
+        """A disconnect can end a stream after prepare but before the generator starts."""
+        path = self._take_embeddings()
+        if path:
+            with contextlib.suppress(OSError):
+                Path(path).unlink(missing_ok=True)
 
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
@@ -1634,7 +1645,7 @@ class Service:
         prompt_ms0 = None                               # the first engine run's prompt read time
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (--debug)
-        emb = getattr(self.embeddings, "path", None)
+        emb = self._take_embeddings()
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
         counted_last = engine_last0                     # the `last` whose windows are in st: a pass without a DONE adds none
@@ -2249,7 +2260,7 @@ class Service:
         engine_last0 = getattr(self.engine, "last", None)
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
-        emb = getattr(self.embeddings, "path", None)
+        emb = self._take_embeddings()
         with self.status_lock:
             self.status["queued"] += 1
             if not par:

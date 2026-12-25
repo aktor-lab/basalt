@@ -158,14 +158,15 @@ CASES = [(dialect, api, path, build) for dialect in DIALECTS for api, (path, bui
 
 
 class Base(unittest.TestCase):
-    def serve(self, dialect, vision=True):
+    def serve(self, dialect, vision=True, batch=0):
         """A server over the mock engine; (post, the engine, the recording vision)."""
         d = tempfile.mkdtemp(prefix="tool-images-test-")
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         seen = RecordingVision(d) if vision else None
-        engine = MockEngine(dialect.tok, "</think>\n\nok", max_context=8192)
+        engine = MockEngine(dialect.tok, "</think>\n\nok", max_context=8192, batch=batch)
         svc = Service(engine, dialect.tok, dialect.template, vision=seen, **dialect.service_args)
         httpd = serve(svc, host="127.0.0.1", port=0)
+        self.httpd, self.svc = httpd, svc
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         port = httpd.server_address[1]
@@ -360,6 +361,38 @@ class TextOnly(Base):
                 self.assertIn("plain", done)
                 via, _, _ = openai_to_messages({"messages": messages})
                 self.assertEqual(dialect.template.render(via, enable_thinking=False), done)
+
+
+class Disconnects(Base):
+    def test_disconnect_before_or_during_generation_releases_image_file_and_slot(self):
+        post, engine, vision = self.serve(Tekken, batch=2)
+        handler = self.httpd.RequestHandlerClass
+        headers = handler._sse
+        path = "/v1/chat/completions"
+        body = dict(openai_request({"a": [image(A), image(B)]}), max_tokens=64)
+        for fail_on in (1, 2):
+            with self.subTest(fail_on=fail_on):
+                writes = []
+
+                def disconnect(request):
+                    headers(request)
+                    write = request.wfile.write
+
+                    def send(data):
+                        writes.append(engine.busy)
+                        if len(writes) == fail_on:
+                            raise BrokenPipeError
+                        return write(data)
+
+                    request.wfile.write = send
+
+                with mock.patch.object(handler, "_sse", disconnect):
+                    self.assertEqual(post(path, dict(body, stream=True))[0], 200)
+                self.assertEqual(writes, [0, 1][:fail_on])
+                self.assertEqual(list(vision.dir.glob("req-*.sve")), [])
+                self.assertEqual(self.svc.slot_stats(), {"total": 2, "active": 0, "queue_depth": 0})
+                self.assertEqual(engine.busy, 0)
+                self.assertEqual(post(path, body)[0], 200)
 
 
 class Refusals(Base):

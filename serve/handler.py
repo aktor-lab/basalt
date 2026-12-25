@@ -834,6 +834,7 @@ def make_handler(target: Service | Router):
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.finish()
+                self.svc.discard_embeddings()
             if self.turn is not None:
                 router.leave(self.turn)
                 self.turn = None
