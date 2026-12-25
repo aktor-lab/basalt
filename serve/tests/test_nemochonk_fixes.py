@@ -60,6 +60,78 @@ class IsolatedErrorBatchEngine(MockEngine):
         self.last = {"finish": "stop", "reused": 0, "prompt_ms": 1.0, "decode_ms": 1.0}
 
 
+def sse_frames(body):
+    frames = [line[6:] for line in body.splitlines() if line.startswith("data: ")]
+    if not frames or frames[-1] != "[DONE]":
+        raise AssertionError("stream did not end with [DONE]")
+    return [json.loads(frame) for frame in frames[:-1]]
+
+
+class TestTekkenCalls(unittest.TestCase):
+    def test_bad_arguments_cannot_complete_or_take_the_next_call(self):
+        good = '[TOOL_CALLS]second[CALL_ID]ok[ARGS] {"arg":{"text":"[TOOL_CALLS]}"}}'
+        for bad in ('first[ARGS]{"k":}', 'first[ARGS]{"k":', 'first[ARGS]', 'first', 'first[ARGS][]',
+                    'first[CALL_ID][ARGS]{}', '[ARGS]{}', 'first[ARGS]{"k":NaN}'):
+            reply = "[TOOL_CALLS]" + bad + good
+            for stream in (False, True):
+                for size in (1, len(reply)):
+                    with self.subTest(bad=bad, stream=stream, size=size):
+                        parser = NemoChonk().parser(stream_tools=stream)
+                        events = [ev for i in range(0, len(reply), size) for ev in parser.feed(reply[i:i + size])]
+                        events += parser.finish()
+                        calls = [e.call for e in events if e.kind == "tool_call"]
+                        self.assertEqual([(c.name, c.id, c.arguments) for c in calls],
+                                         [("second", "ok", {"arg": {"text": "[TOOL_CALLS]}"}})])
+                        if stream:
+                            args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == "ok")
+                            self.assertEqual(json.loads(args), calls[0].arguments)
+        parser = NemoChonk().parser()
+        events = parser.feed('[TOOL_CALLS]first[ARGS]{"k":') + parser.finish()
+        self.assertNotIn("tool_call", [e.kind for e in events])
+
+    def test_openai_streams_parallel_calls_reasoning_and_usage(self):
+        class TekkenTokenizer(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "</s>"]
+
+        tok, dialect = TekkenTokenizer(), NemoChonk()
+        valid = ('[THINK]compare[/THINK][TOOL_CALLS]get_weather[CALL_ID]one[ARGS]{"city":"Paris"}'
+                 '[TOOL_CALLS]get_weather[CALL_ID]two[ARGS]{"city":"Rome"}</s>')
+        invalid = '[TOOL_CALLS]get_weather[ARGS]{"city":}</s>'
+        engine = MockEngine(tok, [valid, invalid, invalid])
+        svc = Service(engine, tok, dialect.template(), dialect=dialect, grammar=True)
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def post(stream):
+            body = {"model": "basalt", "messages": [{"role": "user", "content": "weather"}],
+                    "tools": [TOOL_STRICT], "stream": stream}
+            if stream:
+                body["stream_options"] = {"include_usage": True}
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                return sse_frames(r.read().decode()) if stream else json.load(r)
+
+        frames = post(True)
+        self.assertEqual(engine.requests[-1][1]["_grammar"]["kind"], "tools")
+        self.assertEqual(frames[-1]["choices"], [])
+        self.assertGreater(frames[-1]["usage"]["completion_tokens"], 0)
+        choices = [f["choices"][0] for f in frames[:-1]]
+        self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+        self.assertEqual("".join(c["delta"].get("reasoning_content", "") for c in choices), "compare")
+        parts = [p for c in choices for p in c["delta"].get("tool_calls", [])]
+        self.assertEqual([(p["index"], p["id"], p["function"]["name"]) for p in parts if "id" in p],
+                         [(0, "one", "get_weather"), (1, "two", "get_weather")])
+        for i, city in enumerate(("Paris", "Rome")):
+            args = "".join(p["function"]["arguments"] for p in parts if p["index"] == i)
+            self.assertEqual(json.loads(args), {"city": city})
+
+        self.assertNotEqual(post(True)[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertFalse(post(False)["choices"][0]["message"].get("tool_calls"))
+
+
 class TestErrorIsolation(unittest.TestCase):
     def test_single_slot_grammar_error_does_not_kill_sibling_or_engine(self):
         tok = ByteTokenizer()
@@ -104,6 +176,14 @@ class TestErrorIsolation(unittest.TestCase):
             self.assertEqual(results["ok"][0], 200)
             self.assertEqual(json.loads(results["ok"][1])["choices"][0]["message"]["content"], "healthy reply")
             self.assertTrue(engine.alive())
+
+            code, body = post("TRIGGER_REDRAW_FAIL", stream=True)
+            self.assertEqual(code, 200)
+            frames = sse_frames(body)
+            self.assertEqual(frames[-1]["error"]["type"], "server_error")
+            self.assertIn("grammar", frames[-1]["error"]["message"])
+            self.assertFalse(any(c["finish_reason"] for f in frames for c in f.get("choices", [])))
+            self.assertEqual(svc.slot_stats(), {"total": 2, "active": 0, "queue_depth": 0})
 
             # Follow-up request succeeds on the same live engine without restart.
             code, body = post("follow-up after isolated error")
@@ -190,12 +270,21 @@ class TestHealthReadiness(unittest.TestCase):
             self.assertFalse(body["loaded"])
 
             engine.is_up = True
+            code, body = get_health()
+            self.assertEqual((code, body["loaded"]), (503, False))
             svc.loading = False
             code, body = get_health()
             self.assertEqual(code, 200)
             self.assertEqual(body["status"], "ok")
             self.assertTrue(body["loaded"])
             self.assertEqual(body["max_context"], 65536)
+
+            engine.is_up = False
+            code, body = get_health()
+            self.assertEqual((code, body["loaded"]), (503, False))
+            engine.is_up = True
+            code, body = get_health()
+            self.assertEqual((code, body["loaded"]), (200, True))
         finally:
             httpd.shutdown()
             httpd.server_close()

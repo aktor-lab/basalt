@@ -177,18 +177,17 @@ class NemoChonkTemplate:
         return "".join(parts)
 
 
-def _scan_json_object(buf: str) -> tuple[int, int] | None:
-    """Find the span (start, end) of one complete balanced JSON object starting at the first '{' in `buf`.
-    Returns None if incomplete.
-    """
-    start = buf.find("{")
-    if start < 0:
-        return None
+def _invalid_constant(value: str):
+    """The Python decoder also accepts NaN and infinities by default."""
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _argument_end(buf: str) -> int | None:
+    """End of a JSON object or the start of a new call outside a string. None while incomplete."""
     depth = 0
     in_str = False
     esc = False
-    for i in range(start, len(buf)):
-        ch = buf[i]
+    for i, ch in enumerate(buf):
         if in_str:
             if esc:
                 esc = False
@@ -204,7 +203,9 @@ def _scan_json_object(buf: str) -> tuple[int, int] | None:
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    return (start, i + 1)
+                    return i + 1
+            elif ch == "[" and buf.startswith(CALL, i):
+                return i
     return None
 
 
@@ -270,52 +271,54 @@ class NemoChonkParser:
     def _call(self, out: list[Event]) -> bool:
         if self._call_stage == "name":
             args_at = self.buf.find(ARGS)
+            again = self.buf.find(CALL)
+            if again >= 0 and (args_at < 0 or again < args_at):
+                self.buf = self.buf[again:]
+                self.state = "content"
+                return True
             if args_at < 0:
                 return False
             header = self.buf[:args_at]
             self.buf = self.buf[args_at + len(ARGS):]
-            cid_at = header.find(CALL_ID)
-            if cid_at >= 0:
-                fn_name = header[:cid_at].strip()
-                cid = header[cid_at + len(CALL_ID):].strip()
-                self.call = ToolCall(name=fn_name, arguments={}, id=cid) if cid else ToolCall(name=fn_name, arguments={})
-            else:
-                self.call = ToolCall(name=header.strip(), arguments={})
-            if self.stream_tools:
-                out.append(Event("tool_start", call=self.call))
+            name, marker, cid = header.partition(CALL_ID)
+            name, cid = name.strip(), cid.strip()
+            if not name or (marker and not cid):
+                self.state = "content"
+                return True
+            self.call = ToolCall(name, {}, cid) if cid else ToolCall(name, {})
             self._call_stage = "args"
-            self._streamed_args_len = 0
             return True
 
-        # _call_stage == "args": parse one balanced JSON object (or wait for delimiter)
+        # The next object belongs to this call only if it immediately follows [ARGS].
         assert self.call is not None
-        span = _scan_json_object(self.buf)
-        if span is None:
-            # Stream incremental JSON prefix safely (only after opening '{')
+        self.buf = self.buf.lstrip()
+        if not self.buf:
+            return False
+        if not self.buf.startswith("{"):
+            self.call = None
+            self.state = "content"
+            return True
+        if self.stream_tools and not self._streamed_args_len:
+            out.append(Event("tool_start", call=self.call))
+        end = _argument_end(self.buf)
+        if end is None:
             if self.stream_tools:
-                open_at = self.buf.find("{")
-                if open_at >= 0:
-                    avail = self.buf[open_at:]
-                    keep = frontend.hold_back(avail, HOLD)
-                    safe_len = len(avail) - keep
-                    if safe_len > self._streamed_args_len:
-                        chunk = avail[self._streamed_args_len:safe_len]
-                        self._streamed_args_len = safe_len
-                        out.append(Event("tool_args", chunk, call=self.call))
+                safe = len(self.buf) - frontend.hold_back(self.buf, HOLD)
+                if safe > self._streamed_args_len:
+                    out.append(Event("tool_args", self.buf[self._streamed_args_len:safe], call=self.call))
+                    self._streamed_args_len = safe
             return False
 
-        start, end = span
-        raw_json = self.buf[start:end]
-        if self.stream_tools and len(raw_json) > self._streamed_args_len:
-            out.append(Event("tool_args", raw_json[self._streamed_args_len:], call=self.call))
+        raw_json = self.buf[:end]
         try:
-            parsed = json.loads(raw_json)
-            if not isinstance(parsed, dict):
-                parsed = {"value": parsed}
-        except ValueError:
-            parsed = {}
-        final_call = ToolCall(name=self.call.name, arguments=parsed, id=self.call.id)
-        out.append(Event("tool_call", call=final_call))
+            parsed = json.loads(raw_json, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
+            # Leave any streamed prefix unfinished. An invalid object is not a call with empty arguments.
+            pass
+        else:
+            if self.stream_tools and len(raw_json) > self._streamed_args_len:
+                out.append(Event("tool_args", raw_json[self._streamed_args_len:], call=self.call))
+            out.append(Event("tool_call", call=ToolCall(self.call.name, parsed, self.call.id)))
         self.buf = self.buf[end:]
         self.call = None
         self._call_stage = ""
