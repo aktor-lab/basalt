@@ -1420,10 +1420,13 @@ class DataUrls(unittest.TestCase):
             load_image(huge)
 
     def test_exactly_the_cap(self):
-        with mock.patch.object(image_source, "IMAGE_MAX_BYTES", 6):
-            self.assertEqual(load_image("data:;base64," + base64.b64encode(b"123456").decode()), b"123456")
-            with self.assertRaisesRegex(ValueError, "larger than"):
-                load_image("data:;base64," + base64.b64encode(b"1234567").decode())
+        # The last four base64 characters can represent one, two or three bytes.
+        for cap in (4, 5, 6):
+            with self.subTest(cap=cap), mock.patch.object(image_source, "IMAGE_MAX_BYTES", cap):
+                data = b"x" * cap
+                self.assertEqual(load_image("data:;base64," + base64.b64encode(data).decode()), data)
+                with self.assertRaisesRegex(ValueError, "larger than"):
+                    load_image("data:;base64," + base64.b64encode(data + b"x").decode())
 
 
 class WaitingImages(ImageServer):

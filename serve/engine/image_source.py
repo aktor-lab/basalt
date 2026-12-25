@@ -181,9 +181,12 @@ def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
     if len(payload) > (kind.max_bytes + 2) // 3 * 4:   # checked before anything is decoded
         raise ValueError(f"the {kind.noun} is larger than {kind.max_bytes >> 20} MiB")
     try:
-        return base64.b64decode(payload, validate=True)
+        data = base64.b64decode(payload, validate=True)
     except ValueError:
         raise ValueError("a data: URL's payload is not valid base64") from None
+    if len(data) > kind.max_bytes:                    # the last quartet can cross the exact byte limit
+        raise ValueError(f"the {kind.noun} is larger than {kind.max_bytes >> 20} MiB")
+    return data
 
 
 # ------------------------------------------------------------------------------------------------ files

@@ -121,6 +121,19 @@ int main() {
           "the decoded pixels are the image's");
     check(err.empty(), "a decoded image has no error");
 
+    // A native-format signature alone is not enough. Reject bad headers and missing image data.
+    const std::vector<uint8_t> broken[] = {
+        {one.begin(), one.begin() + 16},
+        {one.begin(), one.end() - 24},
+        png(1, 1, {0, 0, 0, 0}),
+        {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F'},
+        {0xff, 0xd8, 0xff, 0xd9},
+    };
+    for (const auto& data : broken) {
+        err.clear();
+        check(!decode_image(data.data(), data.size(), img, err) && !err.empty(), "invalid PNG or JPEG refused");
+    }
+
     // Malformed GGUF projector files must be refused cleanly (no div-by-zero, wraparound OOB, or stack overflow).
     auto write_gguf = [](const std::string& path, const std::vector<uint8_t>& data) {
         std::FILE* f = basalt::platform::open_file_utf8(path, "wb");

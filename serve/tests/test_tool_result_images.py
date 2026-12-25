@@ -373,6 +373,17 @@ class Refusals(Base):
         self.assertEqual(len(lines), 1, log.getvalue())
         self.assertTrue(lines[0].startswith("[server] error: "), lines[0])
 
+    def test_bad_image_data_before_stream_start(self):
+        post, engine, vision = self.serve(Tekken)
+        path = "/v1/chat/completions"
+        for source, why in (("data:image/png;base64,%%%", "not valid base64"), (A, "larger than")):
+            with self.subTest(source=source), mock.patch.object(image_source, "IMAGE_MAX_BYTES", len(PNG)):
+                status, raw = post(path, dict(openai_request({"a": [image(source)]}), stream=True))
+                self.assertEqual(status, 400, raw)
+                self.assertIn(why, json.loads(raw)["error"]["message"])
+                self.assertEqual((vision.got, engine.requests), ([], []))
+        self.assertEqual(post(path, openai_request({"a": [image(A), image(B)]}))[0], 200)
+
     def test_a_server_without_vision_refuses_with_its_message(self):
         for dialect, api, path, build in CASES:
             with self.subTest(dialect=dialect.name, api=api):
