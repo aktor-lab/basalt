@@ -1753,7 +1753,7 @@ void launch_exl3_dense_impl(
     // Single-kernel DRAM-overlapped fused prep + Blackwell PDL for K2=8 decode/verify (T<=16).
     // For T>16 (e.g. c=16 MTP-3 verify T=32), use single-weight-read 32-token kernel to eliminate gz=2 double reads.
     if constexpr (!OUT_F32) {
-        if (k2 == 8 && T <= 16 && n_ob <= 256 && (T <= 8 || n_ob <= 64)) {
+        if (k2 == 8 && T <= 16 && n_ob <= 256) {
             if (T == 1) {
                 const dim3 grid(static_cast<unsigned>(n_ob), static_cast<unsigned>(k_splits));
                 launch_pdl_fast(exl3_dense_gemm_fused_k8_kernel, grid, dim3(256), s, args);

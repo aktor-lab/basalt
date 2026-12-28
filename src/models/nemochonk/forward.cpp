@@ -71,7 +71,11 @@ void mtp_confidence_gates(bool compact_gpu, int B, float& p0_thr, float& pcum_th
 }
 
 int mtp_batch_depth_cap(bool compact_gpu, int B) {
-    if (compact_gpu || B < 2) return 4;
+    if (B < 2) return 4;
+    if (compact_gpu) {
+        // Keep GB10 batched verify windows inside T<=16 single-weight-read fused EXL3 regime.
+        return std::min(4, std::max(1, 16 / B - 1));
+    }
     // Keep batched verify windows inside the T<=8 tile regime (m8 MoE + fused EXL3 + n8 MXFP8).
     return std::max(1, 8 / B - 1);
 }
@@ -917,6 +921,16 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
                         if (plan.lB) { cublasLtMatrixLayoutDestroy(plan.lB); plan.lB = nullptr; }
                         if (plan.lC) { cublasLtMatrixLayoutDestroy(plan.lC); plan.lC = nullptr; }
                         if (plan.desc) { cublasLtMatmulDescDestroy(plan.desc); plan.desc = nullptr; }
+                    }
+                    if (lt_mx8_plans_.size() >= 256) {
+                        cudaStreamSynchronize(stream_);
+                        for (auto& kv : lt_mx8_plans_) {
+                            if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+                            if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+                            if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+                            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+                        }
+                        lt_mx8_plans_.clear();
                     }
                     it = lt_mx8_plans_.emplace(pkey, plan).first;
                 }
@@ -2704,7 +2718,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             if (sl.n_tokens <= 0) continue;
             max_seq_end = std::max(max_seq_end, static_cast<int>(sl.pos + sl.n_tokens));
         }
-        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 1023) / 1024) * 1024);
+        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 4095) / 4096) * 4096);
 
         uint64_t gkey = 14695981039346656037ull;
         auto mix = [&](uint64_t v) { gkey ^= v; gkey *= 1099511628211ull; };
@@ -3631,7 +3645,7 @@ model::Result NemoChonkForward::draft_batch(NemoChonkForward* const* peers, cons
         cudaMemcpyAsync(d_mtp_lens_, h_mtp_lens_, static_cast<size_t>(max_d * B) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, stream_);
 
-        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 1023) / 1024) * 1024);
+        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 4095) / 4096) * 4096);
         const bool can_graph = (d_mtp_expert_table_ != nullptr && (!tp_ || tp_->supports_cuda_graph()));
 
         if (can_graph) {
