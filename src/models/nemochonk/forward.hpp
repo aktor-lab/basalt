@@ -374,6 +374,10 @@ private:
     float* mx8_splitk_buf_ = nullptr;         // [8, kMaxWindowTokens, 18528] FP32 Split-K scratch
     int32_t* mx8_tickets_ = nullptr;          // [4096] zero-initialized ticketed Split-K counters
     void* exl3_act_scratch_ = nullptr;        // split-FP16 activation scratch for calibrated EXL3 overlay
+    uint8_t* exl3_pf_w_fp8_ = nullptr;        // [max_mx8_elems] FP8 E4M3 weight for EXL3 cuBLASLt prefill
+    uint8_t* exl3_pf_ws_swz_ = nullptr;       // swizzled UE8M0 scales for exl3_pf_w_fp8_
+    size_t exl3_pf_w_cap_ = 0;
+    size_t exl3_pf_ws_cap_ = 0;
     void* lmhead_screen_scratch_ = nullptr;   // 2-stage EXL3 target lm_head screen workspace
 
     // Logits, sampling & MTP draft scratch

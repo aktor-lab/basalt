@@ -74,6 +74,15 @@ void launch_exl3_dequant_to_bf16(
     int K,
     cudaStream_t stream);
 
+/// Fused EXL3 K2=8 dequantization directly into planar FP8 E4M3 [N, K] + 128x4 swizzled UE8M0 scales for cuBLASLt MXFP8 prefill.
+void launch_exl3_dequant_to_mxfp8_swizzled(
+    const void* w_dev,
+    uint8_t* w_fp8,
+    uint8_t* ws_swz,
+    int N,
+    int K,
+    cudaStream_t stream);
+
 /// Copy [T, cols] BF16 into dst[t * ld_dst + dst_col_off .. +cols] (CUDA Graph safe).
 void launch_copy_strided_cols_bf16(
     const __nv_bfloat16* src,

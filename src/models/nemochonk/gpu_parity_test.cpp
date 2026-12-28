@@ -1710,6 +1710,33 @@ bool test_exl3_linear() {
             std::printf("[exl3 %s] decode_inv=0.00e+00 dq_bf16_rel=%.2e (%s)\n",
                         c.tag, ew.rel_l2, dq_ok ? "OK" : "FAIL");
             ok &= dq_ok;
+            if (c.k2 == 8 && (c.N % 128) == 0 && (c.K % 128) == 0) {
+                const size_t nk = static_cast<size_t>(c.N) * static_cast<size_t>(c.K);
+                const size_t ws_b = static_cast<size_t>(c.N) * static_cast<size_t>(c.K / 32);
+                uint8_t *d_fp8_got = nullptr, *d_ws_got = nullptr, *d_fp8_ref = nullptr, *d_ws_ref = nullptr;
+                cudaMalloc(&d_fp8_got, nk);
+                cudaMalloc(&d_ws_got, ws_b);
+                cudaMalloc(&d_fp8_ref, nk);
+                cudaMalloc(&d_ws_ref, ws_b);
+                launch_exl3_dequant_to_mxfp8_swizzled(d_w, d_fp8_got, d_ws_got, c.N, c.K, nullptr);
+                launch_mxfp8_quant_act_swizzled(d_wbf, d_fp8_ref, d_ws_ref, c.N, c.K, nullptr);
+                cudaDeviceSynchronize();
+                auto fp8_got = from_dev(d_fp8_got, nk);
+                auto fp8_ref = from_dev(d_fp8_ref, nk);
+                auto ws_got = from_dev(d_ws_got, ws_b);
+                auto ws_ref = from_dev(d_ws_ref, ws_b);
+                size_t ws_mism = 0, fp8_mism = 0;
+                for (size_t i = 0; i < ws_b; ++i) if (ws_got[i] != ws_ref[i]) ++ws_mism;
+                for (size_t i = 0; i < nk; ++i) if (fp8_got[i] != fp8_ref[i]) ++fp8_mism;
+                const bool mx8_ok = (ws_mism == 0 && fp8_mism == 0);
+                std::printf("[exl3 %s] dq_mxfp8_swz ws_mism=%zu/%zu fp8_mism=%zu/%zu (%s)\n",
+                            c.tag, ws_mism, ws_b, fp8_mism, nk, mx8_ok ? "OK" : "FAIL");
+                ok &= mx8_ok;
+                cudaFree(d_fp8_got);
+                cudaFree(d_ws_got);
+                cudaFree(d_fp8_ref);
+                cudaFree(d_ws_ref);
+            }
             cudaFree(d_wbf);
         }
 

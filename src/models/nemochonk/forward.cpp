@@ -71,7 +71,11 @@ void mtp_confidence_gates(bool compact_gpu, int B, float& p0_thr, float& pcum_th
 }
 
 int mtp_batch_depth_cap(bool compact_gpu, int B) {
-    if (compact_gpu || B < 2) return 4;
+    if (B < 2) return 4;
+    if (compact_gpu) {
+        // Keep GB10 batched verify windows inside T<=16 single-weight-read fused EXL3 regime.
+        return std::min(4, std::max(1, 16 / B - 1));
+    }
     // Keep batched verify windows inside the T<=8 tile regime (m8 MoE + fused EXL3 + n8 MXFP8).
     return std::max(1, 8 / B - 1);
 }
@@ -244,6 +248,8 @@ NemoChonkForward::~NemoChonkForward() {
         cudaFree(exl3_act_scratch_);
         exl3_act_scratch_ = nullptr;
     }
+    free_dev(exl3_pf_w_fp8_);
+    free_dev(exl3_pf_ws_swz_);
     if (lmhead_screen_scratch_) {
         cudaFree(lmhead_screen_scratch_);
         lmhead_screen_scratch_ = nullptr;
@@ -489,8 +495,8 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     if (all_trunk_vram_resident_) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            if (free_b >= (size_t(36) << 30)) prefill_cap_ = kPrefillChunk;
-            else if (free_b >= (size_t(20) << 30)) prefill_cap_ = 4096;
+            if (free_b >= (size_t(24) << 30)) prefill_cap_ = kPrefillChunk;
+            else if (free_b >= (size_t(16) << 30)) prefill_cap_ = 4096;
             else if (free_b >= (size_t(10) << 30)) prefill_cap_ = 2048;
             else prefill_cap_ = 1024;
         } else {
@@ -635,6 +641,11 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     if (model_.has_trunk_overlay()) {
         const size_t exl3_act_b = exl3_dense_act_scratch_bytes(W, max_act_k);
         ok &= (cudaMalloc(&exl3_act_scratch_, exl3_act_b) == cudaSuccess);
+        exl3_pf_w_cap_ = max_mx8_elems;
+        const size_t max_n_pad = static_cast<size_t>(((std::max({n_ff_dense_local_, gdp_in_dim, 2 * D}) + 127) / 128) * 128);
+        exl3_pf_ws_cap_ = max_n_pad * static_cast<size_t>(std::max(D, max_act_k) / 32);
+        ok &= alloc_dev(exl3_pf_w_fp8_, exl3_pf_w_cap_);
+        ok &= alloc_dev(exl3_pf_ws_swz_, exl3_pf_ws_cap_);
     }
 
     ok &= alloc_dev(d_logits_, static_cast<size_t>(W) * static_cast<size_t>(n_vocab_local_));
@@ -794,6 +805,161 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
                 exl3_act_scratch_, mx8_splitk_buf_, mx8_tickets_, stream_);
             return {};
         }
+        // Blackwell MXFP8 Tensor Core prefill for EXL3 weights (2x BF16 TC throughput on sm_120a/sm_121a).
+        {
+            const size_t n_pad = static_cast<size_t>(((N + 127) / 128) * 128);
+            const size_t m_pad = static_cast<size_t>(((T + 127) / 128) * 128);
+            const size_t ks_pad = static_cast<size_t>(K / 32);
+            const size_t x_fp8_b = static_cast<size_t>(T) * static_cast<size_t>(K);
+            const size_t off_xs = (x_fp8_b + 255u) & ~static_cast<size_t>(255u);
+            const size_t xs_b = m_pad * ks_pad;
+            const size_t ws_b = n_pad * ks_pad;
+            const size_t mx8_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * model_.geo().n_embd})) *
+                                       static_cast<size_t>(model_.geo().n_embd) * sizeof(__nv_bfloat16);
+            const int ld_pad = out_ld - N;
+            const bool can_exl3_mx8 = (k2 == 8 && out_ld >= N && (out_ld % 16) == 0 &&
+                                       (clamp_relu2_scale <= 0.0f || out_ld == N) &&
+                                       T < 65536 && N < 65536 && K < 65536 && ld_pad < 65536 &&
+                                       cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
+                                       (K % 128) == 0 && N >= 128 && (N % 128) == 0 &&
+                                       exl3_pf_w_fp8_ != nullptr && exl3_pf_ws_swz_ != nullptr &&
+                                       static_cast<size_t>(N) * static_cast<size_t>(K) <= exl3_pf_w_cap_ &&
+                                       ws_b <= exl3_pf_ws_cap_ && (off_xs + xs_b) <= mx8_tmp_cap);
+            if (can_exl3_mx8) {
+                uint8_t* tmp_base = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
+                uint8_t* d_x_fp8 = tmp_base;
+                uint8_t* d_xs_swz = tmp_base + off_xs;
+                const uint8_t* b_fp8 = (prequant_x && ext_x_fp8 != nullptr) ? ext_x_fp8 : d_x_fp8;
+                const uint8_t* b_xs_swz = (prequant_x && ext_xs_swz != nullptr) ? ext_xs_swz : d_xs_swz;
+                uint8_t* d_w_fp8 = exl3_pf_w_fp8_;
+                uint8_t* d_ws_swz = exl3_pf_ws_swz_;
+
+                const uint64_t pkey = (static_cast<uint64_t>(ld_pad) << 48) |
+                                      (static_cast<uint64_t>(T) << 32) |
+                                      (static_cast<uint64_t>(N) << 16) |
+                                      static_cast<uint64_t>(K);
+                auto it = lt_mx8_plans_.find(pkey);
+                if (it == lt_mx8_plans_.end()) {
+                    LtMx8Plan plan{};
+                    bool pok = (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS);
+                    if (pok) {
+                        const cublasOperation_t opT = CUBLAS_OP_T;
+                        const cublasOperation_t opN = CUBLAS_OP_N;
+                        const int32_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+                        pok &= (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode)) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode)) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_ws_swz, sizeof(d_ws_swz)) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_xs_swz, sizeof(b_xs_swz)) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_8F_E4M3, K, N, K) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_8F_E4M3, K, T, K) == CUBLAS_STATUS_SUCCESS);
+                        pok &= (cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, N, T, out_ld) == CUBLAS_STATUS_SUCCESS);
+                    }
+                    if (pok) {
+                        cublasLtMatmulPreference_t pref = nullptr;
+                        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                                 &cublaslt_ws_bytes_, sizeof(cublaslt_ws_bytes_));
+                            cublasLtMatmulHeuristicResult_t hr[16] = {};
+                            int got = 0;
+                            if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.lA, plan.lB, plan.lC, plan.lC,
+                                                               pref, 16, hr, &got) == CUBLAS_STATUS_SUCCESS && got > 0) {
+                                plan.algo = hr[0].algo;
+                                plan.valid = true;
+                                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                                const bool not_capturing =
+                                    (cudaStreamIsCapturing(stream_, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone);
+                                if (got > 1 && not_capturing) {
+                                    launch_exl3_dequant_to_mxfp8_swizzled(w->ptr, d_w_fp8, d_ws_swz, N, K, stream_);
+                                    if (!prequant_x) {
+                                        launch_mxfp8_quant_act_swizzled(x, d_x_fp8, d_xs_swz, T, K, stream_);
+                                    }
+                                    cudaEvent_t e0 = nullptr, e1 = nullptr;
+                                    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+                                        const float alpha_t = 1.0f, beta_t = 0.0f;
+                                        float best_ms = 1e30f;
+                                        for (int ai = 0; ai < got; ++ai) {
+                                            if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_t,
+                                                               d_w_fp8, plan.lA, b_fp8, plan.lB,
+                                                               &beta_t, y, plan.lC, y, plan.lC,
+                                                               &hr[ai].algo, cublaslt_ws_, cublaslt_ws_bytes_, stream_) !=
+                                                CUBLAS_STATUS_SUCCESS) {
+                                                continue;
+                                            }
+                                            cudaEventRecord(e0, stream_);
+                                            const cublasStatus_t st1 = cublasLtMatmul(
+                                                cublaslt_, plan.desc, &alpha_t,
+                                                d_w_fp8, plan.lA, b_fp8, plan.lB,
+                                                &beta_t, y, plan.lC, y, plan.lC,
+                                                &hr[ai].algo, cublaslt_ws_, cublaslt_ws_bytes_, stream_);
+                                            const cublasStatus_t st2 = cublasLtMatmul(
+                                                cublaslt_, plan.desc, &alpha_t,
+                                                d_w_fp8, plan.lA, b_fp8, plan.lB,
+                                                &beta_t, y, plan.lC, y, plan.lC,
+                                                &hr[ai].algo, cublaslt_ws_, cublaslt_ws_bytes_, stream_);
+                                            cudaEventRecord(e1, stream_);
+                                            if (st1 == CUBLAS_STATUS_SUCCESS && st2 == CUBLAS_STATUS_SUCCESS &&
+                                                cudaEventSynchronize(e1) == cudaSuccess) {
+                                                float ms = 0.0f;
+                                                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
+                                                    best_ms = ms;
+                                                    plan.algo = hr[ai].algo;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (e0) cudaEventDestroy(e0);
+                                    if (e1) cudaEventDestroy(e1);
+                                }
+                            }
+                            cublasLtMatmulPreferenceDestroy(pref);
+                        }
+                    }
+                    if (!plan.valid) {
+                        if (plan.lA) { cublasLtMatrixLayoutDestroy(plan.lA); plan.lA = nullptr; }
+                        if (plan.lB) { cublasLtMatrixLayoutDestroy(plan.lB); plan.lB = nullptr; }
+                        if (plan.lC) { cublasLtMatrixLayoutDestroy(plan.lC); plan.lC = nullptr; }
+                        if (plan.desc) { cublasLtMatmulDescDestroy(plan.desc); plan.desc = nullptr; }
+                    }
+                    if (lt_mx8_plans_.size() >= 256) {
+                        cudaStreamSynchronize(stream_);
+                        for (auto& kv : lt_mx8_plans_) {
+                            if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+                            if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+                            if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+                            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+                        }
+                        lt_mx8_plans_.clear();
+                    }
+                    it = lt_mx8_plans_.emplace(pkey, plan).first;
+                }
+                if (it->second.valid) {
+                    launch_exl3_dequant_to_mxfp8_swizzled(w->ptr, d_w_fp8, d_ws_swz, N, K, stream_);
+                    if (!prequant_x) {
+                        launch_mxfp8_quant_act_swizzled(x, d_x_fp8, d_xs_swz, T, K, stream_);
+                    }
+                    cublasLtMatmulDescSetAttribute(it->second.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                   &d_ws_swz, sizeof(d_ws_swz));
+                    cublasLtMatmulDescSetAttribute(it->second.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                   &b_xs_swz, sizeof(b_xs_swz));
+                    const float alpha = 1.0f, beta = 0.0f;
+                    const cublasStatus_t st = cublasLtMatmul(
+                        cublaslt_, it->second.desc, &alpha,
+                        d_w_fp8, it->second.lA,
+                        b_fp8, it->second.lB,
+                        &beta, y, it->second.lC, y, it->second.lC,
+                        &it->second.algo, cublaslt_ws_, cublaslt_ws_bytes_, stream_);
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        if (clamp_relu2_scale > 0.0f) {
+                            launch_clamped_relu2(y, y, static_cast<int64_t>(T) * N, clamp_relu2_scale,
+                                                 /*round_before_sq=*/false, stream_);
+                        }
+                        return {};
+                    }
+                }
+            }
+        }
         launch_exl3_dequant_to_bf16(w->ptr, mx8_w_bf16_tmp_, k2, N, K, stream_);
         const float alpha = 1.0f, beta = 0.0f;
         const cublasStatus_t st = cublasGemmEx(
@@ -856,8 +1022,8 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
             const uint8_t* w_planar = static_cast<const uint8_t*>(w->ptr);
             const uint8_t* w_scales = w_planar + static_cast<size_t>(N) * static_cast<size_t>(K);
 
-            const uint64_t pkey = (static_cast<uint64_t>(T) << 34) |
-                                  (static_cast<uint64_t>(N) << 17) |
+            const uint64_t pkey = (static_cast<uint64_t>(T) << 32) |
+                                  (static_cast<uint64_t>(N) << 16) |
                                   static_cast<uint64_t>(K);
             auto it = lt_mx8_plans_.find(pkey);
             if (it == lt_mx8_plans_.end()) {
@@ -951,6 +1117,8 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
                     launch_mxfp8_quant_act_swizzled(x, d_x_fp8, d_xs_swz, T, K, stream_);
                 }
                 launch_mxfp8_swizzle_scales(w_scales, d_ws_swz, N, K, stream_);
+                cublasLtMatmulDescSetAttribute(it->second.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                               &d_ws_swz, sizeof(d_ws_swz));
                 cublasLtMatmulDescSetAttribute(it->second.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                                                &b_xs_swz, sizeof(b_xs_swz));
                 const float alpha = 1.0f, beta = 0.0f;
@@ -1029,9 +1197,15 @@ model::Result NemoChonkForward::linear_ffn_pair_mxfp8(const DevTensor* w1, const
     const size_t ws_b = n_pad * static_cast<size_t>(N_mid / 32);
     const size_t mx8_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * model_.geo().n_embd})) *
                                static_cast<size_t>(model_.geo().n_embd) * sizeof(__nv_bfloat16);
+    auto is_lt_w = [&](const DevTensor* wt) -> bool {
+        return wt != nullptr &&
+               (wt->type == kTypeMxfp8 ||
+                (kernels::cpu::exl3_supported(wt->type) && kernels::cpu::exl3_k2(wt->type) == 8 &&
+                 exl3_pf_w_fp8_ != nullptr && exl3_pf_ws_swz_ != nullptr));
+    };
     const bool can_fuse =
         activation_tap_ == nullptr &&
-        w1 && w2 && w1->type == kTypeMxfp8 && w2->type == kTypeMxfp8 &&
+        is_lt_w(w1) && is_lt_w(w2) &&
         T > lt_cutoff && clamp_relu2_scale > 0.0f &&
         cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
         (K % 128) == 0 && (N_mid % 128) == 0 && K >= 128 && N_mid >= 128 &&
@@ -1160,8 +1334,12 @@ model::Result NemoChonkForward::run_dsa_layer_batch(const std::string& prefix, i
         const size_t iq_ws_b = iq_n_pad * static_cast<size_t>(D / 32);
         const size_t iq_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * D})) *
                                   static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+        const bool iq_is_exl3_k8 = (w_iqb != nullptr && kernels::cpu::exl3_supported(w_iqb->type) &&
+                                    kernels::cpu::exl3_k2(w_iqb->type) == 8 && (iq_n % 128) == 0 &&
+                                    exl3_pf_w_fp8_ != nullptr && exl3_pf_ws_swz_ != nullptr);
         const bool fuse_iq_ln = (activation_tap_ == nullptr && T_total > 32 && D == 3072 && cublaslt_ != nullptr &&
-                                 cublaslt_ws_ != nullptr && w_iqb != nullptr && w_iqb->type == kTypeMxfp8 &&
+                                 cublaslt_ws_ != nullptr && w_iqb != nullptr &&
+                                 (w_iqb->type == kTypeMxfp8 || iq_is_exl3_k8) &&
                                  iq_n >= 128 && (iq_n % 16) == 0 && (iq_off_ws + iq_ws_b) <= iq_tmp_cap);
         if (fuse_iq_ln) {
             uint8_t* tmp_base = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
@@ -1648,8 +1826,12 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
     const size_t lat_ws_b = lat_n_pad * static_cast<size_t>(n_lat / 32);
     const size_t lat_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * D})) *
                                static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+    const bool w_up_lt = (w_up != nullptr &&
+                          (w_up->type == kTypeMxfp8 ||
+                           (kernels::cpu::exl3_supported(w_up->type) && kernels::cpu::exl3_k2(w_up->type) == 8 &&
+                            (D % 128) == 0 && exl3_pf_w_fp8_ != nullptr && exl3_pf_ws_swz_ != nullptr)));
     if (activation_tap_ == nullptr && T > 32 && n_lat == 768 && cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
-        w_up != nullptr && w_up->type == kTypeMxfp8 && (lat_off_ws + lat_ws_b) <= lat_tmp_cap) {
+        w_up_lt && (lat_off_ws + lat_ws_b) <= lat_tmp_cap) {
         uint8_t* tmp_base = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
         launch_latent_rmsnorm_quant_swz(y_lat_accum_, static_cast<const float*>(lnorm->ptr),
                                         tmp_base, tmp_base + lat_off_xs, T, n_lat, g.norm_eps, stream_);
@@ -2043,25 +2225,35 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
         const DevTensor* anw = Tget("attn_norm.weight");
         const DevTensor* srl = (bs.ffn == FfnKind::Moe) ? Tget("wr_sc.read_logit") : nullptr;
         const DevTensor* snw = (bs.ffn == FfnKind::Moe) ? Tget("sc_norm.weight") : nullptr;
+        auto is_lt_w = [&](const DevTensor* wt) -> bool {
+            return wt != nullptr &&
+                   (wt->type == kTypeMxfp8 ||
+                    (kernels::cpu::exl3_supported(wt->type) && kernels::cpu::exl3_k2(wt->type) == 8 &&
+                     exl3_pf_w_fp8_ != nullptr && exl3_pf_ws_swz_ != nullptr));
+        };
         const DevTensor* gdp_fused_w = (bs.mixer == MixerKind::Gdp) ? Tget("gdp_in.weight") : nullptr;
+        const DevTensor* gdp_ov_qkvz_w = (bs.mixer == MixerKind::Gdp) ? Tget("gdp_qkvz.weight") : nullptr;
+        const DevTensor* gdp_ov_db_w = (bs.mixer == MixerKind::Gdp) ? Tget("gdp_db.weight") : nullptr;
+        const bool gdp_use_ov = (gdp_ov_qkvz_w != nullptr && gdp_ov_db_w != nullptr);
         const DevTensor* dsa_q_w = (bs.mixer == MixerKind::Dsa)
             ? (Tget("attn_qkv.weight") ? Tget("attn_qkv.weight") : Tget("attn_q.weight"))
             : nullptr;
         const bool tp_on_blk = (tp_ != nullptr && tp_->enabled());
         const bool prequant_mixer =
-            can_lt_swz && ((bs.mixer == MixerKind::Gdp && gdp_fused_w != nullptr && gdp_fused_w->type == kTypeMxfp8) ||
-                           (bs.mixer == MixerKind::Dsa && dsa_q_w != nullptr && dsa_q_w->type == kTypeMxfp8));
+            can_lt_swz && ((bs.mixer == MixerKind::Gdp && ((gdp_use_ov && is_lt_w(gdp_ov_qkvz_w)) ||
+                                                           (!gdp_use_ov && is_lt_w(gdp_fused_w)))) ||
+                           (bs.mixer == MixerKind::Dsa && is_lt_w(dsa_q_w)));
         const DevTensor* rdown_w = (bs.ffn == FfnKind::Moe) ? Tget("ffn_routed_down.weight") : nullptr;
         const bool prequant_sc =
             prequant_mixer && bs.ffn == FfnKind::Moe && !tp_on_blk && n_tokens <= moe_cap_ &&
             srl != nullptr && snw != nullptr && sc_q_fp8_ != nullptr && sc_qs_swz_ != nullptr &&
-            rdown_w != nullptr && rdown_w->type == kTypeMxfp8 &&
+            is_lt_w(rdown_w) &&
             d_trunk_expert_tables_[static_cast<size_t>(model_.moe_tier_index(b))] != nullptr;
         if (prequant_mixer) {
             launch_wide_residual_write_dual_read_swz(
                 wide_streams_, pend_u, pend_extra, pend_wl, pend_ret, g.max_forget,
                 static_cast<const float*>(arl->ptr), static_cast<const float*>(anw->ptr),
-                (bs.mixer == MixerKind::Gdp) ? nullptr : h_mixer_,
+                (bs.mixer == MixerKind::Gdp && !gdp_use_ov) ? nullptr : h_mixer_,
                 wr_q_fp8, wr_qs_swz,
                 srl ? static_cast<const float*>(srl->ptr) : nullptr,
                 snw ? static_cast<const float*>(snw->ptr) : nullptr,
@@ -2120,14 +2312,14 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
                     }
                 }
                 const bool want_prequant_gdp_o =
-                    (!batch_small && slices.size() == 1 && can_lt_swz && gdp_o_w != nullptr &&
-                     gdp_o_w->type == kTypeMxfp8 && (gdp_heads_local_ & 1) == 0 && (z_dim % 128) == 0);
+                    (!batch_small && slices.size() == 1 && can_lt_swz && is_lt_w(gdp_o_w) &&
+                     (gdp_heads_local_ & 1) == 0 && (z_dim % 128) == 0);
                 const int db_dim = dec_dim + beta_dim;
                 const __nv_bfloat16* gdp_db_direct = nullptr;
                 if (ov_qkvz != nullptr && ov_db != nullptr) {
                     const int qkvz_dim = gdp_d_conv_ + z_dim;
                     if (auto r = linear_bf16_or_mxfp8(ov_qkvz, h_mixer_, gdp_in_buf_, n_tokens, qkvz_dim, D,
-                                                       0.0f, false, nullptr, nullptr, gdp_in_dim); !r.ok()) return r;
+                                                       0.0f, prequant_mixer, nullptr, nullptr, gdp_in_dim); !r.ok()) return r;
                     if (n_tokens == 1) {
                         if (auto r = linear_bf16_or_mxfp8(ov_db, h_mixer_, gdp_in_buf_ + qkvz_dim, 1, db_dim, D); !r.ok()) return r;
                     } else {
@@ -2294,12 +2486,12 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
         if (can_lt_swz) {
             if (bs.ffn == FfnKind::Dense) {
                 const DevTensor* w1 = Tget("ffn_w1.weight");
-                prequant_ffn = (w1 != nullptr && w1->type == kTypeMxfp8);
+                prequant_ffn = is_lt_w(w1);
             } else if (bs.ffn == FfnKind::Moe && !moe_disp.launched && !tp_on && n_tokens <= moe_cap_) {
                 const int moe_idx = model_.moe_tier_index(b);
                 const DevTensor* w1 = Tget("ffn_w1_shexp.weight");
                 prequant_ffn = (d_trunk_expert_tables_[static_cast<size_t>(moe_idx)] != nullptr &&
-                                w1 != nullptr && w1->type == kTypeMxfp8);
+                                is_lt_w(w1));
             }
         }
         if (prequant_ffn) {
@@ -2526,7 +2718,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             if (sl.n_tokens <= 0) continue;
             max_seq_end = std::max(max_seq_end, static_cast<int>(sl.pos + sl.n_tokens));
         }
-        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 1023) / 1024) * 1024);
+        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 4095) / 4096) * 4096);
 
         uint64_t gkey = 14695981039346656037ull;
         auto mix = [&](uint64_t v) { gkey ^= v; gkey *= 1099511628211ull; };
@@ -3453,7 +3645,7 @@ model::Result NemoChonkForward::draft_batch(NemoChonkForward* const* peers, cons
         cudaMemcpyAsync(d_mtp_lens_, h_mtp_lens_, static_cast<size_t>(max_d * B) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, stream_);
 
-        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 1023) / 1024) * 1024);
+        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 4095) / 4096) * 4096);
         const bool can_graph = (d_mtp_expert_table_ != nullptr && (!tp_ || tp_->supports_cuda_graph()));
 
         if (can_graph) {
