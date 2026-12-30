@@ -196,7 +196,7 @@ Verifier::~Verifier() {
     }
     if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_done_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -427,6 +427,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
+              mapped(128, (void**) &h_done_, (void**) &m_done_, "done", &err) &&
               mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_, "q", &err) &&
               mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_, "qp", &err) &&
               mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_, "top", &err) &&

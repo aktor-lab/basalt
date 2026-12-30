@@ -237,5 +237,6 @@ void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
 /// A draft block's `n` ids and chances into mapped host memory, then *seq_src to `done` once they are visible to the host.
 void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
                          const uint32_t* seq_src, void* stream);
+void verify_signal_done(uint32_t* done, const uint32_t* seq_src, uint32_t seq_val, void* stream);
 
 }  // namespace basalt::kernels

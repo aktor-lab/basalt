@@ -690,6 +690,8 @@ private:
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr;
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
+    uint32_t* h_done_ = nullptr; uint32_t* m_done_ = nullptr;   // [0]=GPU release done, [16]=host target seq
+    uint32_t done_seq_ = 0;
     int32_t* h_q_ = nullptr;     int32_t* m_q_ = nullptr;       // the probe's tokens: the window's drafts
     float* h_qp_ = nullptr;      float* m_qp_ = nullptr;        // the probe's probabilities
     int32_t* h_top_ = nullptr;   int32_t* m_top_ = nullptr;     // T * kTopIds: the sampled rows' kept lists

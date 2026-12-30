@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -216,6 +217,8 @@ bool Verifier::WindowRecorder::head() {
             sp.greedy = true;
             sp.temperature = 0.0f;
             sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+            if (!v_.batch_rec_ && v_.m_done_ != nullptr && v_.tp_sync_ == nullptr && v_.next_ == nullptr)
+                verify_signal_done(v_.m_done_, v_.m_done_ + 16, 0u, cs);
         }
     }
     stamp(g.n_layers, 1);

@@ -545,6 +545,10 @@ __global__ void draft_finish_signal_kernel(const int32_t* ids_src, const float* 
     }
     release_sys(done, *(const volatile uint32_t*) seq_src);
 }
+__global__ void verify_signal_done_kernel(uint32_t* done, const uint32_t* seq_src, uint32_t seq_val) {
+    pdl_wait();
+    release_sys(done, seq_src != nullptr ? *(const volatile uint32_t*) seq_src : seq_val);
+}
 }  // namespace
 
 void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream) {
@@ -559,6 +563,11 @@ void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t*
     launch_pdl(draft_finish_signal_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, ids_src, conf_src, ids_dst, conf_dst, n, done,
                seq_src);
     check("draft_finish_signal");
+}
+
+void verify_signal_done(uint32_t* done, const uint32_t* seq_src, uint32_t seq_val, void* stream) {
+    launch_pdl(verify_signal_done_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, done, seq_src, seq_val);
+    check("verify_signal_done");
 }
 
 }  // namespace basalt::kernels

@@ -19,6 +19,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "../mapped_wait.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
@@ -341,6 +342,12 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
+    if (h_done_ != nullptr && next_ == nullptr && tp_sync_ == nullptr) {
+        if (++done_seq_ == 0u) ++done_seq_;
+        *(volatile uint32_t*) (h_done_ + 16) = done_seq_;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        basalt::platform::store_fence();
+    }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
@@ -598,12 +605,21 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
+    const bool use_mapped_wait = h_done_ != nullptr && !prof_on_ &&
+                                 tp_sync_ == nullptr && next_ == nullptr && !last_batch_ && head_err.empty();
+    if (early_sample && use_mapped_wait) {
+        if (++done_seq_ == 0u) ++done_seq_;
+        verify_signal_done(m_done_, nullptr, done_seq_, cs_);
+    }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
-    // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
-    // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
-    // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
-    // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    cudaError_t se = cudaSuccess;
+    if (use_mapped_wait) {
+        const MappedWait mw = wait_mapped_done(h_done_, done_seq_, cs_);
+        se = mw.error;
+        if (se == cudaSuccess && mw.missing) se = cudaStreamSynchronize(cs_);
+    } else {
+        se = cudaStreamSynchronize(cs_);
+    }
     gm.mark(-1);
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
