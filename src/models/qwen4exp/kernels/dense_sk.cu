@@ -382,7 +382,7 @@ DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, cons
         return {};
     const int rows = n_out0 + n_out1;
     const int sm = sms > 0 ? sms : 1;
-    if (rows / 32 > 65535 || !(rows > 2048 || ncols > 32 || rows >= 32 * sm)) return {};
+    if (rows / 32 > 65535 || !(rows > 2048 || ncols > 32 || rows >= 32 * sm || rows >= 1024)) return {};
     const bool by128 = n_out0 % 128 == 0 && n_out1 % 128 == 0;
     // Large 128-aligned shapes keep BM=128 (128x32 st4 up to 32 cols, 128x64 st2 above) with weight-stationary grid
     // order so fewer waves launch on smaller SM counts while adjacent token tiles share weights in L2.

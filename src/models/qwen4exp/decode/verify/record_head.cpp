@@ -61,7 +61,7 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                if (v_.head_ != nullptr && v_.head_->loaded() && hc_fused_q8_rows_ok()) {
+                if (v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8p() == nullptr && hc_fused_q8_rows_ok()) {
                     h.xq = v_.xq_;
                     head_q8 = true;
                 }
@@ -117,7 +117,7 @@ bool Verifier::WindowRecorder::head() {
         const bool all_rows = touched_place(models::qwen4exp::head_place(g));
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (!head_q8 && v_.head_->i8p() == nullptr) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
@@ -215,6 +215,7 @@ bool Verifier::WindowRecorder::head() {
             SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
+            sp.skip_if_gt1 = (!all_rows && v_.head_keep_d_ != nullptr) ? v_.head_keep_d_ : nullptr;
             sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
         }
     }

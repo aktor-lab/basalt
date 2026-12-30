@@ -28,6 +28,7 @@ namespace {
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
                                       int pmin, int plen, int* __restrict__ out) {
+    if (p.skip_if_gt1 != nullptr && __ldg(p.skip_if_gt1) > 1) return;
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     (void) pmin;
@@ -124,8 +125,10 @@ __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best)
 #endif
 // grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
-                                                                            int n_vocab, int* __restrict__ out) {
+                                                                            int n_vocab, int* __restrict__ out,
+                                                                            const int* __restrict__ skip_if_gt1) {
 #if AM_CLUSTER
+    if (skip_if_gt1 != nullptr && __ldg(skip_if_gt1) > 1) return;
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ float cv[kAmCtas];    // on CTA 0: each CTA's result

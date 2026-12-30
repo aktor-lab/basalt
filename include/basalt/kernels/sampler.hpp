@@ -89,6 +89,7 @@ struct SamplerParams {
     const float* q_p = nullptr;
     int q_n = 0;
     int n_drawn = 0;
+    const int* skip_if_gt1 = nullptr;              // optional device ptr (head_keep_d): greedy exits early when *ptr > 1
 };
 
 // Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and
@@ -156,7 +157,8 @@ size_t sampler_wide_bytes(int n_vocab);
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (needs thread-block clusters): the same token as
 // sample_tokens' one-block argmax.  False (nothing launched) where it
 // cannot run: a device without thread-block clusters.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           const int* skip_if_gt1 = nullptr);
 
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
 // row_top_prob sums it (below), then map_ids through `map` (nullptr: none).  Bitwise those three calls;

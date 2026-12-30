@@ -71,7 +71,8 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
     return n_vocab > 0 && wide_buffers(stream, n_vocab, w);
 }
 
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           const int* skip_if_gt1) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
@@ -106,7 +107,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     }
     if (ok[dev] != 1) return false;
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out, skip_if_gt1);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -206,7 +207,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         // `sampler_greedy_cluster_kernel`.
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+        if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream, p.skip_if_gt1))) {
             ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
