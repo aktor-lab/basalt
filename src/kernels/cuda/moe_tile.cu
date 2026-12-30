@@ -79,8 +79,11 @@ template<int H> using GateUp = xt::TmaCfg<H, 8, 32, 2, false, 256, 4>;
 template<int H> using GateUpMidCompact = xt::TmaCfg<H, 4, 16, 2, false, 512>;
 template<int H> using GateUpCompact = xt::TmaCfg<H, 8, 16, 3>;
 using GateUpWideCompact = xt::TmaCfg<kHidden, 4, 32, 1, false, kHidden, 1, true>;
+using GateUpT8Mid = xt::TmaCfg<kHidden, 4, 8, 2, false, 512, 4, false>;
 constexpr int kSmallGateUp = 8;
 constexpr int kBulkGateUp = 8;
+constexpr int kT8MaxRows = 16;
+constexpr int kT8MaxPairs = 128;
 constexpr int kCompactGateUp = 256;
 constexpr int kMidGateUp = 1024;
 
@@ -96,6 +99,7 @@ template<int F> using DownBulk = xt::TmaCfg<F, 2, 8, 2, false, F, 1>;
 using DownBulk64 = xt::TmaCfg<kFf, 4, 8, 2, false, kFf, 1>;
 using DownBulk128 = xt::TmaCfg<kFf, 8, 8, 2, false, kFf, 1>;
 using DownBulk64T16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1>;
+using DownBulk32Direct = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1, true>;
 template<int F> using DownWide = xt::TmaCfg<F, 8, 16, 2>;
 template<int F> using DownChunk = xt::TmaCfg<F, 4, 8, 2, false, 256, 4>;
 using DownWideCompact = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1, true>;
@@ -250,6 +254,13 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
     } else if (p.pairs <= (bulk ? kSmallGateUp : kBulkGateUp)) {
         gate_up_one<GateUpSmall<H>>(e, p, x, h, s);   // 3072: the FP32-row shape takes the bulk band too
     } else {
+        if constexpr (bulk) {
+            if (rows <= kT8MaxRows && p.pairs <= kT8MaxPairs) {
+                launch_rows_f16(x, rows, H, xh, s);
+                gate_up_one<GateUpT8Mid>(e, p, xh, h, s);
+                return;
+            }
+        }
         launch_rows_f16(x, rows, H, xh, s);
         if (bulk && p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid<H>>(e, p, xh, h, s);
@@ -268,7 +279,8 @@ void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y
             else down_one<F, DownWide<F>>(e, p, h, y, s);
         }
     } else if constexpr (F == kFf) {
-        if (p.pairs <= kSmallDown) down_one<F, DownBulk64>(e, p, h, y, s);
+        if (p.pairs <= kT8MaxPairs) down_one<F, DownBulk32Direct>(e, p, h, y, s);
+        else if (p.pairs <= kSmallDown) down_one<F, DownBulk64>(e, p, h, y, s);
         else if (p.pairs <= kMidDown) down_one<F, DownBulk128>(e, p, h, y, s);
         else down_one<F, DownBulk64T16>(e, p, h, y, s);
     } else {
